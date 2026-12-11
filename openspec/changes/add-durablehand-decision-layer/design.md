@@ -187,15 +187,21 @@ Still true: Temporal itself is unauthenticated and history is plaintext. The pro
 Five reviews found defects in the same place: deciding from a command's text
 whether it is safe to run on the host. The sandbox replaces that question.
 
-- `DURABLEHAND_SANDBOX=docker`: every command runs as `docker run --rm` with the
-  working directory bind-mounted at `/workspace` and nothing else from the host;
-  `--network none` by default (`DURABLEHAND_SANDBOX_NETWORK`), `--cap-drop ALL`,
-  `no-new-privileges`, pid/memory/cpu limits. Image: `DURABLEHAND_SANDBOX_IMAGE`
-  (default `python:3.12-slim`).
+- `DURABLEHAND_SANDBOX=docker`: one container per workflow run, started on the
+  first command (`docker run --detach --rm ... sleep <TTL>`) with the working
+  directory bind-mounted at `/workspace` and nothing else from the host;
+  commands arrive by `docker exec`. `--network none` by default
+  (`DURABLEHAND_SANDBOX_NETWORK`), `--cap-drop ALL`, `no-new-privileges`,
+  pid/memory/cpu limits. Image: `DURABLEHAND_SANDBOX_IMAGE` (default
+  `python:3.12-slim`). Paths containing `,` `=` `"` or line breaks are refused
+  (they would add mount options).
+- Lifetime: the workflow removes the container when it ends; the container also
+  exits by itself after `DURABLEHAND_SANDBOX_TTL_S` (default 4 h). A command
+  that times out removes the container, and the next command starts a new one.
 - In this mode the gate allows every command (workdir-root rule still applies);
   no allowlist, no approvals. The model is told it has a disposable Linux shell.
 - Host mode (allowlist + approvals) stays the default and is unchanged.
 - Limits: the mounted folder is writable, so the agent can damage it (use git or
-  a copy); one container per command, so only files in the folder persist; with
+  a copy); each command is a new shell, so `cd` and variables do not carry over; with
   the network enabled, the folder's contents can be sent out. Not reviewed by
   Codex yet.

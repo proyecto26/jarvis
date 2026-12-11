@@ -36,6 +36,7 @@ with workflow.unsafe.imports_passed_through():
         dh_llm_turn,
         dh_resolve_model,
         dh_run_shell,
+        dh_sandbox_stop,
         dh_verify_approval,
     )
     from triforce.durablehand.core import (
@@ -132,6 +133,21 @@ class DurableHandWorkflow:
             dh_resolve_model, inp.model_id,
             start_to_close_timeout=timedelta(seconds=30), retry_policy=_LLM_RETRY,
         )
+        if info.sandbox_network is None:
+            return await self._loop(inp, info)
+        try:
+            return await self._loop(inp, info)
+        finally:
+            # Best effort: the container also exits on its own after its TTL.
+            try:
+                await workflow.execute_activity(
+                    dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=90),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _loop(self, inp: DurableHandInput, info: ModelInfo) -> DurableHandResult:
         meter = Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp())
         if not info.supported:
             return self._result(

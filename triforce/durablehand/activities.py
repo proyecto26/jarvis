@@ -104,11 +104,29 @@ def sandbox_workdir_ok(workdir: str) -> bool:
     return not any(c in real for c in ',="\n\r')
 
 
-def sandbox_argv(command: str, workdir: str, name: str) -> list[str]:
+def sandbox_ttl_s() -> int:
+    """Upper bound on a task container's life: it exits on its own even if the
+    worker dies before stopping it."""
+    try:
+        return max(60, int(os.getenv("DURABLEHAND_SANDBOX_TTL_S", "14400")))
+    except ValueError:
+        return 14400
+
+
+def sandbox_name(workflow_id: str, run_id: str) -> str:
+    """One container per workflow run."""
+    import hashlib
+
+    digest = hashlib.sha256(f"{workflow_id}\x00{run_id}".encode()).hexdigest()[:20]
+    return f"durablehand-{digest}"
+
+
+def sandbox_start_argv(workdir: str, name: str) -> list[str]:
+    """Start the task's container. It only sleeps; commands arrive by ``docker exec``."""
     if not sandbox_workdir_ok(workdir):
         raise ValueError("working directory path is not safe to mount")
     return [
-        "docker", "run", "--rm", "--name", name,
+        "docker", "run", "--detach", "--rm", "--name", name,
         "--network", sandbox_network(),
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", os.getenv("DURABLEHAND_SANDBOX_PIDS", "512"),
@@ -116,8 +134,43 @@ def sandbox_argv(command: str, workdir: str, name: str) -> list[str]:
         "--cpus", os.getenv("DURABLEHAND_SANDBOX_CPUS", "4"),
         "--mount", f"type=bind,source={os.path.realpath(workdir)},target={SANDBOX_WORKDIR}",
         "--workdir", SANDBOX_WORKDIR,
-        sandbox_image(), "sh", "-c", command,
+        sandbox_image(), "sleep", str(sandbox_ttl_s()),
     ]
+
+
+def sandbox_exec_argv(command: str, name: str) -> list[str]:
+    return ["docker", "exec", "--workdir", SANDBOX_WORKDIR, name, "sh", "-c", command]
+
+
+async def _docker(*args: str, timeout: float = 120.0) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        stdin=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return -1, "docker did not answer in time"
+    return proc.returncode or 0, out.decode("utf-8", "replace").strip()
+
+
+async def sandbox_ensure(workdir: str, name: str) -> tuple[bool, str]:
+    """Make sure the task's container is running. Returns (started_now, error)."""
+    code, out = await _docker("inspect", "-f", "{{.State.Running}}", name, timeout=30)
+    if code == 0 and out == "true":
+        return False, ""
+    await _docker("rm", "-f", name, timeout=60)
+    # A first run may have to pull the image.
+    code, out = await _docker(*sandbox_start_argv(workdir, name)[1:], timeout=900)
+    return True, ("" if code == 0 else f"could not start the sandbox container: {out[-400:]}")
+
+
+@activity.defn
+async def dh_sandbox_stop(_: str = "") -> None:
+    """Remove this workflow run's container (no-op when there is none)."""
+    info = activity.info()
+    await _docker("rm", "-f", sandbox_name(info.workflow_id, info.workflow_run_id), timeout=60)
 
 
 def shell_argv(command: str) -> list[str]:
@@ -363,25 +416,32 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
     else:
         kwargs["start_new_session"] = True
     container = ""
+    note = ""
     if sandbox_enabled():
-        import uuid
-
         if not sandbox_workdir_ok(req.workdir):
             return ShellResult("not run: working directory path contains characters that "
                                "are not safe to mount (, = \" or a line break)", exit_code=-2)
-
-        container = f"durablehand-{uuid.uuid4().hex[:12]}"
-        argv = sandbox_argv(req.command, req.workdir, container)
+        info = activity.info()
+        container = sandbox_name(info.workflow_id, info.workflow_run_id)
+        _, err = await sandbox_ensure(req.workdir, container)
+        if err:
+            return ShellResult(f"not run: {err}", exit_code=-2)
+        argv = sandbox_exec_argv(req.command, container)
         # The docker client needs the host's own environment (pipe/socket, PATH);
         # none of it reaches the container.
         env: dict[str, str] | None = None
+        note = ("\n[the sandbox container was reset: anything installed or changed "
+                "outside /workspace is gone]")
     else:
         argv = shell_argv(req.command)
         env = child_env()
 
     def kill() -> None:
+        # A process started by `docker exec` cannot be signalled from outside, so
+        # a command that overruns takes its container with it; the next command
+        # starts a fresh one.
         if container:
-            subprocess.run(["docker", "kill", container], capture_output=True, check=False)
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
         _kill_tree(proc.pid)
 
     proc = await asyncio.create_subprocess_exec(
@@ -407,7 +467,7 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
                 text = await reader
                 await proc.wait()
                 return ShellResult(
-                    truncate_middle(text + f"\n[timed out after {req.timeout_s}s; killed]"),
+                    truncate_middle(text + f"\n[timed out after {req.timeout_s}s; killed]" + note),
                     exit_code=-1, timed_out=True,
                 )
             done, _ = await asyncio.wait({reader}, timeout=min(5.0, remaining))
@@ -423,7 +483,7 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
                         await proc.wait()
                         return ShellResult(
                             truncate_middle(
-                                text + f"\n[timed out after {req.timeout_s}s; killed]"),
+                                text + f"\n[timed out after {req.timeout_s}s; killed]" + note),
                             exit_code=-1, timed_out=True)
                     try:
                         await asyncio.wait_for(asyncio.shield(proc.wait()), min(5.0, left))
@@ -449,4 +509,4 @@ def _kill_tree(pid: int) -> None:
 
 
 ALL_ACTIVITIES = [dh_resolve_model, dh_llm_turn, dh_assess_shell, dh_run_shell,
-                  dh_verify_approval]
+                  dh_verify_approval, dh_sandbox_stop]

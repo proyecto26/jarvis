@@ -477,13 +477,16 @@ class TestSandbox:
         from triforce.durablehand import activities as a
 
         monkeypatch.delenv("DURABLEHAND_SANDBOX_NETWORK", raising=False)
-        argv = a.sandbox_argv("echo hi; rm -rf /", str(tmp_path), "n1")
-        assert argv[:3] == ["docker", "run", "--rm"]
+        argv = a.sandbox_start_argv(str(tmp_path), "n1")
+        assert argv[:4] == ["docker", "run", "--detach", "--rm"]
         assert argv[argv.index("--network") + 1] == "none"
         assert "ALL" in argv and "no-new-privileges" in argv
-        assert argv[-3:] == ["sh", "-c", "echo hi; rm -rf /"]  # one argument, no host shell
+        assert argv[-2] == "sleep" and int(argv[-1]) >= 60       # dies on its own
         mounts = [x for x in argv if x.startswith("type=bind")]
         assert len(mounts) == 1 and mounts[0].endswith("target=/workspace")
+        ex = a.sandbox_exec_argv("echo hi; rm -rf /", "n1")
+        assert ex[-3:] == ["sh", "-c", "echo hi; rm -rf /"]      # one argument, no host shell
+        assert a.sandbox_name("w", "r1") != a.sandbox_name("w", "r2")
 
     @pytest.mark.asyncio
     async def test_mount_option_smuggling_refused(self, monkeypatch, tmp_path):
@@ -495,7 +498,7 @@ class TestSandbox:
         monkeypatch.setenv("DURABLEHAND_SANDBOX", "docker")
         monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
         with pytest.raises(ValueError):
-            a.sandbox_argv("ls", str(bad), "n1")
+            a.sandbox_start_argv(str(bad), "n1")
         d = await ActivityEnvironment().run(a.dh_assess_shell, a.ShellRequest("ls", str(bad), 5))
         assert d.verdict == "deny"
         r = await ActivityEnvironment().run(a.dh_run_shell, a.ShellRequest("ls", str(bad), 5))
@@ -542,5 +545,18 @@ class TestSandbox:
         assert "leak-me" not in r.output and r.output.count("No such file") == 3
         r = await run("wget -q -T 3 -O - http://example.com; echo rc=$?")
         assert "rc=0" not in r.output                               # no network
-        r = await run("sleep 60", 3)
-        assert r.timed_out and r.exit_code == -1
+        try:
+            # state outside the folder lasts for the task; `cd` does not carry over
+            await run("echo kept > /tmp/state && cd /tmp")
+            r = await run("cat /tmp/state && pwd")
+            assert "kept" in r.output and "/workspace" in r.output
+            r = await run("sleep 60", 3)
+            assert r.timed_out and r.exit_code == -1 and "reset" in r.output
+            r = await run("cat /tmp/state 2>&1; echo alive")       # fresh container
+            assert "kept" not in r.output and "alive" in r.output
+        finally:
+            await ActivityEnvironment().run(a.dh_sandbox_stop, "")
+        import subprocess
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", "name=durablehand-"],
+                              capture_output=True, text=True).stdout.strip()
+        assert left == ""

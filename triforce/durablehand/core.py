@@ -167,10 +167,11 @@ for you. Pick your own approach, commands and timeouts.
 Tools: `shell` runs one command ({shell}) in {workdir}; `memory` saves or deletes your \
 own notes, which are shown to you below on every turn and survive crashes and restarts.
 
-The shell is a disposable Linux container. {workdir} is the user's real project \
-folder and is the only thing that persists; everything else (installed packages, \
-files elsewhere, environment variables) is gone after each command. Use pipes, \
-scripts and any tool freely; nothing asks for approval. {network}
+The shell is a Linux container that lives for this task. {workdir} is the user's \
+real project folder and outlives the task; packages you install and files elsewhere \
+last until the task ends, or until a command times out, which resets the container. \
+Every command starts a new shell in {workdir}, so `cd` and variables do not carry \
+over. Use pipes, scripts and any tool freely; nothing asks for approval. {network}
 
 After each turn the framework appends one line with the turn number, context size, \
 tokens and cost so far, and elapsed time. When the task is done, reply without \
@@ -187,8 +188,9 @@ Work in this loop and keep it short:
 Save anything you must not forget with `memory` (key + short text).
 
 Rules:
-- The shell is a disposable Linux container. Only files under {workdir} persist \
-between commands; that folder is the user's real project. Pipes and scripts are fine.
+- The shell is a Linux container for this task. {workdir} is the user's real \
+project. Every command starts in {workdir}: `cd` and variables do not carry over, \
+installed packages do. Pipes and scripts are fine.
 - {network}
 - Never delete or overwrite the user's files unless the task says so.
 - When the task is done, answer in plain text without calling a tool.
