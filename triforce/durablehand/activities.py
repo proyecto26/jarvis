@@ -1,0 +1,452 @@
+"""DurableHand activities — every non-deterministic step lives here.
+
+- ``dh_llm_turn``     one model call through the router's provider layer
+- ``dh_assess_shell`` System-One decision + ActionGate for a shell command
+- ``dh_run_shell``    run one command with heartbeats and a hard timeout
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import platform
+import subprocess
+from dataclasses import dataclass, field
+from typing import Any
+
+from temporalio import activity
+from temporalio.exceptions import ApplicationError
+
+from triforce.durablehand.core import truncate_middle
+
+
+#: Providers whose adapter round-trips tool calls + tool results natively.
+#: Gemini/Ollama adapters flatten history to text today (see design §4).
+SUPPORTED_PROVIDERS = frozenset({"lmstudio"})
+
+
+@dataclass
+class ModelInfo:
+    model_id: str
+    provider: str
+    tags: list[str]
+    cost_per_1k: float
+    context_window: int
+    supported: bool
+    #: Docker network mode when commands run in the container sandbox, else None.
+    sandbox_network: str | None = None
+
+
+@dataclass
+class LLMTurnRequest:
+    model_id: str
+    messages: list[dict]
+    tools: list[dict] = field(default_factory=list)
+    temperature: float = 0.2
+    max_tokens: int = 4096
+
+
+@dataclass
+class LLMTurnResult:
+    text: str
+    tool_calls: list[dict]
+    usage: dict
+    provider: str
+
+
+@dataclass
+class ShellRequest:
+    command: str
+    workdir: str
+    timeout_s: int
+    purpose: str = ""
+    task: str = ""  # the user's original task: trusted scope for the gate
+
+
+@dataclass
+class ShellResult:
+    output: str
+    exit_code: int
+    timed_out: bool = False
+
+
+@dataclass
+class GateDecision:
+    verdict: str  # allow | escalate | deny
+    reason: str
+    destructive: bool = False
+
+
+SANDBOX_WORKDIR = "/workspace"
+
+
+def sandbox_enabled() -> bool:
+    """``DURABLEHAND_SANDBOX=docker``: every command runs in a throwaway container
+    with only the working directory mounted. The container is the safety
+    boundary, so commands are not gated or approved one by one."""
+    return os.getenv("DURABLEHAND_SANDBOX", "").strip().lower() == "docker"
+
+
+def sandbox_image() -> str:
+    return os.getenv("DURABLEHAND_SANDBOX_IMAGE", "").strip() or "python:3.12-slim"
+
+
+def sandbox_network() -> str:
+    """Docker network mode for the sandbox. Default ``none``: a command can
+    damage the mounted folder but cannot send its contents anywhere."""
+    return os.getenv("DURABLEHAND_SANDBOX_NETWORK", "").strip() or "none"
+
+
+def sandbox_workdir_ok(workdir: str) -> bool:
+    """The path goes into a ``--mount`` spec, whose fields are split on commas:
+    a folder name with ``,`` ``=`` ``"`` or a line break could add mount options."""
+    real = os.path.realpath(workdir)
+    return not any(c in real for c in ',="\n\r')
+
+
+def sandbox_argv(command: str, workdir: str, name: str) -> list[str]:
+    if not sandbox_workdir_ok(workdir):
+        raise ValueError("working directory path is not safe to mount")
+    return [
+        "docker", "run", "--rm", "--name", name,
+        "--network", sandbox_network(),
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--pids-limit", os.getenv("DURABLEHAND_SANDBOX_PIDS", "512"),
+        "--memory", os.getenv("DURABLEHAND_SANDBOX_MEMORY", "4g"),
+        "--cpus", os.getenv("DURABLEHAND_SANDBOX_CPUS", "4"),
+        "--mount", f"type=bind,source={os.path.realpath(workdir)},target={SANDBOX_WORKDIR}",
+        "--workdir", SANDBOX_WORKDIR,
+        sandbox_image(), "sh", "-c", command,
+    ]
+
+
+def shell_argv(command: str) -> list[str]:
+    if platform.system() == "Windows":
+        exe = "pwsh" if _which("pwsh") else "powershell"
+        return [exe, "-NoProfile", "-NonInteractive", "-Command", command]
+    return ["bash", "-lc", command]
+
+
+def shell_label() -> str:
+    return "PowerShell" if platform.system() == "Windows" else "bash"
+
+
+def _which(name: str) -> bool:
+    import shutil
+
+    return shutil.which(name) is not None
+
+
+@activity.defn
+async def dh_resolve_model(model_id: str) -> ModelInfo:
+    from triforce.llm.registry import get_registry
+
+    m = get_registry().get(model_id)
+    if m is None:
+        raise ApplicationError(f"unknown model id {model_id!r}", non_retryable=True)
+    return ModelInfo(m.id, m.provider, sorted(m.tags), m.cost_per_1k_tokens_usd,
+                     m.context_window, m.provider in SUPPORTED_PROVIDERS,
+                     sandbox_network() if sandbox_enabled() else None)
+
+
+@activity.defn
+async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
+    from triforce.llm.providers.registry import get_provider
+    from triforce.llm.registry import get_registry
+
+    model = get_registry().get(req.model_id)
+    if model is None:
+        raise ApplicationError(f"unknown model id {req.model_id!r}", non_retryable=True)
+    provider = get_provider(model.provider)
+    if provider is None:
+        raise ApplicationError(f"provider {model.provider!r} unavailable", non_retryable=True)
+    try:
+        resp = await asyncio.to_thread(
+            provider.generate,
+            model.base_id,
+            req.messages,
+            req.tools or None,
+            {"temperature": req.temperature, "max_tokens": req.max_tokens,
+             "timeout_seconds": 300},
+        )
+    except Exception as exc:  # noqa: BLE001
+        status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(
+            exc, "code", None
+        )
+        if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+            raise ApplicationError(f"{type(exc).__name__}: {exc}", non_retryable=True) from exc
+        raise
+    calls = []
+    for i, fc in enumerate(resp.function_calls):
+        calls.append({
+            "id": fc.get("id") or f"call_{i}",  # the workflow re-ids every call
+            "name": fc.get("name", ""),
+            "args": fc.get("args") or {},
+        })
+    return LLMTurnResult(text=resp.text, tool_calls=calls, usage=dict(resp.usage),
+                         provider=model.provider)
+
+
+@activity.defn
+async def dh_assess_shell(req: ShellRequest) -> GateDecision:
+    from triforce.decision import assess_shell_command
+
+    if not os.path.isdir(req.workdir):
+        return GateDecision("deny", f"working directory does not exist: {req.workdir}")
+    if not workdir_allowed(req.workdir):
+        return GateDecision("deny", "working directory is outside the roots allowed on "
+                                    "this worker (DURABLEHAND_WORKDIRS)")
+    if sandbox_enabled():
+        if not sandbox_workdir_ok(req.workdir):
+            return GateDecision("deny", "working directory path contains characters "
+                                        "that are not safe to mount (, = \" or a line break)")
+        return GateDecision("allow", "runs in the container sandbox")
+    result = await asyncio.to_thread(
+        assess_shell_command, req.command, req.purpose, None, None,
+        os.path.abspath(req.workdir), req.task,
+    )
+    return GateDecision(result.verdict.value, result.reason, result.destructive)
+
+
+def workdir_allowed(workdir: str) -> bool:
+    """A workflow may only use a working directory under a root the worker's
+    operator configured (``DURABLEHAND_WORKDIRS``, os.pathsep-separated; default:
+    the worker's own start directory). Whoever can start a workflow must not be
+    able to point the agent at an arbitrary folder."""
+    roots = [r for r in os.getenv("DURABLEHAND_WORKDIRS", "").split(os.pathsep) if r.strip()]
+    roots = roots or [os.getcwd()]
+    try:
+        real = os.path.realpath(workdir)
+        return any(
+            os.path.commonpath([os.path.realpath(r), real]) == os.path.realpath(r) for r in roots
+        )
+    except (ValueError, OSError):
+        return False
+
+
+@dataclass
+class ApprovalCheck:
+    call_id: str
+    command: str
+    workdir: str
+    proof: str
+
+
+@activity.defn
+async def dh_verify_approval(req: ApprovalCheck) -> bool:
+    """Authenticate an approval. Reaching Temporal is not authority to approve:
+    the approver must hold the secret configured on the worker. Without a
+    configured secret no approval is accepted (escalated commands do not run)."""
+    import hmac
+
+    from triforce.durablehand.core import approval_proof
+
+    secret = os.getenv("DURABLEHAND_APPROVAL_SECRET", "")
+    if len(secret) < 16 or not req.proof:
+        return False
+    expected = approval_proof(secret, req.call_id, req.command, req.workdir)
+    return hmac.compare_digest(expected, req.proof)
+
+
+_JOB: Any = None  # process-wide Job Object handle (Windows); must stay alive
+_CONTAINED: bool | None = None
+
+
+def ensure_containment() -> bool:
+    """Bind every child of this worker to the worker's lifetime. Fail closed.
+
+    Windows: the worker process itself joins a Job Object with
+    KILL_ON_JOB_CLOSE *before* any command starts, so children inherit the job
+    from birth (no assignment race) and are killed when the worker dies.
+    Returns False when containment could not be established — callers must
+    then refuse to run commands.
+
+    POSIX has no portable equivalent: commands are killed on timeout/cancel via
+    their process group, and a worker crash is reported as OUTCOME UNKNOWN.
+    """
+    global _JOB, _CONTAINED
+    if _CONTAINED is not None:
+        return _CONTAINED
+    if platform.system() != "Windows":
+        _CONTAINED = True
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in
+                        ("ReadOp", "WriteOp", "OtherOp", "ReadTx", "WriteTx", "OtherTx")]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("Basic", BASIC), ("Io", IO),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        info = EXT()
+        info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = bool(job) and bool(
+            k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        ) and bool(k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()))
+        if ok:
+            _JOB = job
+        _CONTAINED = ok
+    except Exception:  # noqa: BLE001
+        _CONTAINED = False
+    return bool(_CONTAINED)
+
+
+async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> str:
+    """Drain ``stream`` keeping only the first and last ``limit/2`` bytes in memory."""
+    half = max(1, limit // 2)
+    head = bytearray()
+    tail = bytearray()
+    dropped = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if len(head) < half:
+            take = half - len(head)
+            head += chunk[:take]
+            chunk = chunk[take:]
+        if chunk:
+            tail += chunk
+            if len(tail) > half:
+                dropped += len(tail) - half
+                del tail[: len(tail) - half]
+    text = head.decode("utf-8", "replace")
+    if dropped:
+        text += f"\n... [{dropped} bytes truncated] ...\n"
+    return text + tail.decode("utf-8", "replace")
+
+
+@activity.defn
+async def dh_run_shell(req: ShellRequest) -> ShellResult:
+    """Run one command; heartbeat every 5 s; kill the process tree on timeout/cancel."""
+    from triforce.decision.shell_policy import child_env
+
+    if not os.path.isdir(req.workdir):
+        # Fail closed: never fall back to the worker's own directory.
+        return ShellResult(f"not run: working directory does not exist: {req.workdir}",
+                           exit_code=-2)
+    if not workdir_allowed(req.workdir):
+        return ShellResult("not run: working directory is outside the roots allowed on "
+                           "this worker (DURABLEHAND_WORKDIRS)", exit_code=-2)
+    if not ensure_containment():
+        return ShellResult("not run: could not bind child processes to the worker's "
+                           "lifetime (Job Object unavailable)", exit_code=-2)
+    kwargs: dict[str, Any] = {}
+    if platform.system() == "Windows":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+    else:
+        kwargs["start_new_session"] = True
+    container = ""
+    if sandbox_enabled():
+        import uuid
+
+        if not sandbox_workdir_ok(req.workdir):
+            return ShellResult("not run: working directory path contains characters that "
+                               "are not safe to mount (, = \" or a line break)", exit_code=-2)
+
+        container = f"durablehand-{uuid.uuid4().hex[:12]}"
+        argv = sandbox_argv(req.command, req.workdir, container)
+        # The docker client needs the host's own environment (pipe/socket, PATH);
+        # none of it reaches the container.
+        env: dict[str, str] | None = None
+    else:
+        argv = shell_argv(req.command)
+        env = child_env()
+
+    def kill() -> None:
+        if container:
+            subprocess.run(["docker", "kill", container], capture_output=True, check=False)
+        _kill_tree(proc.pid)
+
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=req.workdir,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        stdin=asyncio.subprocess.DEVNULL,
+        **kwargs,
+    )
+    from triforce.durablehand.core import MAX_TOOL_OUTPUT_CHARS
+
+    assert proc.stdout is not None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + req.timeout_s
+    reader = asyncio.ensure_future(_read_bounded(proc.stdout, MAX_TOOL_OUTPUT_CHARS))
+    try:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                kill()
+                text = await reader
+                await proc.wait()
+                return ShellResult(
+                    truncate_middle(text + f"\n[timed out after {req.timeout_s}s; killed]"),
+                    exit_code=-1, timed_out=True,
+                )
+            done, _ = await asyncio.wait({reader}, timeout=min(5.0, remaining))
+            activity.heartbeat()
+            if done:
+                # EOF on the pipe is not process exit: a command can close its
+                # output and keep running. The same deadline covers the wait.
+                text = reader.result()
+                while proc.returncode is None:
+                    left = deadline - loop.time()
+                    if left <= 0:
+                        kill()
+                        await proc.wait()
+                        return ShellResult(
+                            truncate_middle(
+                                text + f"\n[timed out after {req.timeout_s}s; killed]"),
+                            exit_code=-1, timed_out=True)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(proc.wait()), min(5.0, left))
+                    except asyncio.TimeoutError:
+                        activity.heartbeat()
+                return ShellResult(truncate_middle(text), exit_code=proc.returncode or 0)
+    except asyncio.CancelledError:
+        kill()
+        raise
+
+
+def _kill_tree(pid: int) -> None:
+    try:
+        if platform.system() == "Windows":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, check=False)
+        else:
+            import signal
+
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+
+
+ALL_ACTIVITIES = [dh_resolve_model, dh_llm_turn, dh_assess_shell, dh_run_shell,
+                  dh_verify_approval]

@@ -44,6 +44,13 @@ def _initialize_default_providers() -> None:
     except Exception as exc:
         logger.debug("Ollama provider unavailable: %s", exc)
 
+    try:
+        from triforce.llm.providers.lmstudio import LMStudioProvider
+
+        register_provider(LMStudioProvider())
+    except Exception as exc:
+        logger.debug("LM Studio provider unavailable: %s", exc)
+
     _INITIALIZED = True
 
 

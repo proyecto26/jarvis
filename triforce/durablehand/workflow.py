@@ -1,0 +1,332 @@
+"""DurableHandWorkflow — a FreeHand-style loop made durable by Temporal.
+
+Every model call and every shell command is an activity, so a worker crash
+resumes from the last *recorded* step. Recovery contract for shell commands
+(they are not idempotent):
+
+- ``dh_run_shell`` runs at most once (``maximum_attempts=1``) — never re-run
+  automatically after a crash;
+- if its outcome is unknown (worker lost, heartbeat/start-to-close timeout,
+  cancellation) the model is told so explicitly and must verify state before
+  doing anything else. Foreground processes do not survive worker loss.
+
+Run it on a host-affine task queue (``DURABLEHAND_TASK_QUEUE``): shell state,
+localhost model servers and the desktop belong to one machine.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+from temporalio import workflow
+from temporalio.common import RetryPolicy
+from temporalio.exceptions import ActivityError
+
+with workflow.unsafe.imports_passed_through():
+    from triforce.durablehand.activities import (
+        ApprovalCheck,
+        GateDecision,
+        LLMTurnRequest,
+        LLMTurnResult,
+        ModelInfo,
+        ShellRequest,
+        ShellResult,
+        dh_assess_shell,
+        dh_llm_turn,
+        dh_resolve_model,
+        dh_run_shell,
+        dh_verify_approval,
+    )
+    from triforce.durablehand.core import (
+        Budget,
+        Meter,
+        apply_memory_op,
+        build_system_prompt,
+        clamp_timeout,
+        profile_for,
+        provider_tools,
+        render_messages,
+        tool_specs,
+    )
+
+
+@dataclass
+class DurableHandInput:
+    task: str
+    model_id: str
+    workdir: str = "."
+    shell: str = "PowerShell"
+    profile: str | None = None  # override: freehand | scaffold
+    budget: Budget = field(default_factory=Budget)
+    approval_timeout_minutes: float = 10.0
+
+
+@dataclass
+class DurableHandResult:
+    status: str  # done | budget | error | unknown_outcome
+    answer: str
+    turns: int
+    usd: float
+    notes: dict[str, str]
+    meter_line: str
+
+
+_LLM_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
+_ONCE = RetryPolicy(maximum_attempts=1)
+
+
+@workflow.defn
+class DurableHandWorkflow:
+    def __init__(self) -> None:
+        self._notes: dict[str, str] = {}
+        self._history: list[dict] = []
+        self._meter_line = ""
+        self._pending_approval: dict | None = None
+        self._approval: bool | None = None  # answer for the pending nonce only
+        self._call_seq = 0
+        self._approval_proof = ""
+        # Set when a command's outcome is uncertain (worker lost / timed out);
+        # cleared only by a later command that completed with a known result.
+        self._needs_inspection = False
+
+    # -- observability ------------------------------------------------------
+    @workflow.query
+    def meter(self) -> str:
+        return self._meter_line
+
+    @workflow.query
+    def notes(self) -> dict[str, str]:
+        return dict(self._notes)
+
+    @workflow.query
+    def pending_approval(self) -> dict | None:
+        return self._pending_approval
+
+    # -- human / Judge approval of an escalated command ----------------------
+    @workflow.signal
+    def approve(self, call_id: str, approved: bool, proof: str = "") -> None:
+        """Approve or reject the command currently in ``pending_approval``.
+
+        ``call_id`` is a workflow-generated one-time nonce bound to the exact
+        command + working directory shown in ``pending_approval``. A stale,
+        reused or mismatched id is ignored, and the answer is consumed once.
+        An approval (not a rejection) must carry ``proof`` =
+        ``approval_proof(DURABLEHAND_APPROVAL_SECRET, call_id, command, workdir)``;
+        it is verified on the worker, so reaching Temporal is not enough.
+        """
+        if self._pending_approval and self._pending_approval.get("call_id") == call_id:
+            self._approval = approved
+            self._approval_proof = proof
+
+    @workflow.signal
+    def resolve_recovery(self, note: str = "") -> None:
+        """A person confirms the state after an uncertain command was checked."""
+        self._needs_inspection = False
+        self._history.append({"role": "user",
+                              "content": f"[operator] uncertain outcome resolved. {note}"})
+
+    @workflow.run
+    async def run(self, inp: DurableHandInput) -> DurableHandResult:
+        info: ModelInfo = await workflow.execute_activity(
+            dh_resolve_model, inp.model_id,
+            start_to_close_timeout=timedelta(seconds=30), retry_policy=_LLM_RETRY,
+        )
+        meter = Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp())
+        if not info.supported:
+            return self._result(
+                "error",
+                f"provider {info.provider!r} cannot round-trip tool calls yet; "
+                "use an LM Studio model (see design §4)",
+                meter,
+            )
+        profile = profile_for(info.tags, inp.profile)
+        tools = provider_tools(info.provider, tool_specs(profile))
+        self._history.append({"role": "user", "content": inp.task})
+
+        while True:
+            stop = self._admission(meter, inp.budget)
+            if stop:
+                return self._result("budget", f"Stopped: {stop}.", meter)
+
+            if info.sandbox_network is None:
+                system = build_system_prompt(profile, self._notes, inp.shell, inp.workdir)
+            else:
+                system = build_system_prompt(profile, self._notes, "sh, Linux",
+                                             "/workspace", info.sandbox_network)
+            llm_timeout = 360.0
+            left = self._remaining_s(meter, inp.budget)
+            if left is not None:
+                llm_timeout = max(5.0, min(llm_timeout, left))
+            turn: LLMTurnResult = await workflow.execute_activity(
+                dh_llm_turn,
+                LLMTurnRequest(info.model_id,
+                               render_messages(info.provider, system, self._history), tools),
+                start_to_close_timeout=timedelta(seconds=llm_timeout),
+                retry_policy=_LLM_RETRY,
+            )
+            meter.record(turn.usage)
+            # Provider call ids are untrusted (may repeat): the workflow owns ids.
+            for c in turn.tool_calls:
+                self._call_seq += 1
+                c["id"] = f"dh_{self._call_seq}"
+            self._history.append({"role": "assistant", "content": turn.text,
+                                  "tool_calls": turn.tool_calls})
+            self._meter_line = meter.status_line(workflow.now().timestamp(), info.context_window)
+
+            if not turn.tool_calls:
+                if self._needs_inspection:
+                    # The model finished without inspecting the state after an
+                    # uncertain command: do not report success.
+                    return self._result(
+                        "unknown_outcome",
+                        "A command's outcome is unknown and was never verified. "
+                        f"Model's unverified answer: {turn.text}",
+                        meter,
+                    )
+                return self._result("done", turn.text, meter)
+
+            barrier: str | None = None
+            if self._needs_inspection and len(turn.tool_calls) > 1:
+                barrier = ("state is unverified after an uncertain command: run ONE "
+                           "inspection command per turn until it is verified")
+                # the first call is still allowed to run as the inspection
+                first_free = True
+            else:
+                first_free = False
+            for call in turn.tool_calls:
+                stop = self._admission(meter, inp.budget, before_action=True)
+                if barrier and first_free:
+                    first_free = False
+                    result = await self._run_tool(call, inp, profile, meter)
+                elif barrier:
+                    # Recovery barrier: nothing else runs until the model has seen
+                    # the unknown outcome and re-inspected the state.
+                    result = f"not run: {barrier}"
+                elif stop:
+                    result = f"not run: {stop}"
+                else:
+                    result = await self._run_tool(call, inp, profile, meter)
+                    if result.startswith(("OUTCOME UNKNOWN", "TIMED OUT")):
+                        barrier = "an earlier command in this turn has an uncertain outcome"
+                self._history.append({"role": "tool", "tool_call_id": call["id"],
+                                      "name": call["name"], "content": result})
+
+            self._meter_line = meter.status_line(workflow.now().timestamp(), info.context_window)
+            # The meter rides on the last tool result so every provider sees it.
+            self._history[-1]["content"] += "\n" + self._meter_line
+
+    def _remaining_s(self, meter: Meter, budget: Budget) -> float | None:
+        if budget.max_minutes is None:
+            return None
+        return budget.max_minutes * 60 - (workflow.now().timestamp() - meter.started_at)
+
+    def _admission(self, meter: Meter, budget: Budget, before_action: bool = False) -> str | None:
+        """Budget check before every model call and every action."""
+        now = workflow.now().timestamp()
+        if before_action:
+            # The turn budget limits model calls, not the actions of the current turn.
+            budget = Budget(max_turns=10**9, max_usd=budget.max_usd,
+                            max_minutes=budget.max_minutes)
+        stop = meter.exceeded(budget, now)
+        if stop:
+            return stop
+        if budget.max_usd is not None and meter.cost_per_1k > 0 and not meter.usage_known:
+            return "cost budget cannot be enforced: the provider stopped reporting usage"
+        return None
+
+    async def _run_tool(self, call: dict, inp: DurableHandInput, profile: str,
+                        meter: Meter) -> str:
+        name, args = call.get("name"), call.get("args") or {}
+        if name == "memory":
+            self._notes, msg = apply_memory_op(self._notes, args)
+            return msg
+        if name != "shell":
+            return f"error: unknown tool {name!r}; available: shell, memory"
+
+        command = str(args.get("command", "")).strip()
+        if not command:
+            return "error: shell needs a command"
+        remaining = self._remaining_s(meter, inp.budget)
+        req = ShellRequest(command, inp.workdir,
+                           clamp_timeout(args.get("timeout_s"), profile, remaining),  # type: ignore[arg-type]
+                           str(args.get("purpose", "")), inp.task)
+
+        gate: GateDecision = await workflow.execute_activity(
+            dh_assess_shell, req,
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=_LLM_RETRY,
+        )
+        if gate.verdict == "deny":
+            return f"refused by safety gate: {gate.reason}"
+        if gate.verdict == "escalate" and self._needs_inspection:
+            # After an uncertain command only read-only inspection may run: an
+            # approval must not be able to repeat a possibly half-done mutation.
+            return ("not run: a previous command has an unknown outcome. Only a simple "
+                    "read-only inspection command can run until the state is verified "
+                    "(or an operator sends resolve_recovery).")
+        if gate.verdict == "escalate":
+            nonce = str(workflow.uuid4())
+            self._approval = None
+            self._pending_approval = {"call_id": nonce, "command": command,
+                                      "workdir": inp.workdir, "reason": gate.reason}
+            # Never let one approval wait consume the whole time budget.
+            wait_s = inp.approval_timeout_minutes * 60
+            if remaining is not None:
+                wait_s = max(1.0, min(wait_s, remaining * 0.5))
+            try:
+                await workflow.wait_condition(lambda: self._approval is not None,
+                                              timeout=timedelta(seconds=wait_s))
+            except TimeoutError:
+                return (f"not run: needs approval ({gate.reason}) and none arrived in "
+                        f"{wait_s / 60:.1f} min; try a different, clearly safe command "
+                        "or explain what approval you need")
+            finally:
+                approved, self._approval = self._approval, None  # consume once
+                proof, self._approval_proof = self._approval_proof, ""
+                self._pending_approval = None
+            if not approved:
+                return f"not run: approval denied ({gate.reason})"
+            authentic: bool = await workflow.execute_activity(
+                dh_verify_approval, ApprovalCheck(nonce, command, inp.workdir, proof),
+                start_to_close_timeout=timedelta(seconds=15), retry_policy=_LLM_RETRY,
+            )
+            if not authentic:
+                return ("not run: the approval could not be authenticated (missing or "
+                        "wrong proof, or no approval secret configured on the worker)")
+
+        # The gate and the approval wait took time: re-check the budget and
+        # re-clamp the timeout against what is actually left now.
+        stop = self._admission(meter, inp.budget, before_action=True)
+        if stop:
+            return f"not run: {stop}"
+        req.timeout_s = clamp_timeout(req.timeout_s, profile,  # type: ignore[arg-type]
+                                      self._remaining_s(meter, inp.budget))
+
+        try:
+            res: ShellResult = await workflow.execute_activity(
+                dh_run_shell, req,
+                start_to_close_timeout=timedelta(seconds=req.timeout_s + 30),
+                heartbeat_timeout=timedelta(seconds=30),
+                retry_policy=_ONCE,  # side effects: never re-run automatically
+            )
+        except ActivityError as exc:
+            self._needs_inspection = True
+            return (
+                "OUTCOME UNKNOWN: the command may or may not have run (worker lost or "
+                f"timed out: {exc.cause or exc}). Inspect the current state before "
+                "doing anything else; do not assume it succeeded or failed."
+            )
+        if res.timed_out:
+            self._needs_inspection = True
+            return ("TIMED OUT: the command was killed and may have partially run. "
+                    f"Inspect the current state before continuing.\n{res.output}")
+        if res.exit_code == 0 and gate.verdict == "allow":
+            # Only a successful read-only (auto-allowed) inspection clears the
+            # barrier; a failed, refused or approved-mutating command does not.
+            self._needs_inspection = False
+        return f"exit {res.exit_code}\n{res.output}"
+
+    def _result(self, status: str, answer: str, meter: Meter) -> DurableHandResult:
+        return DurableHandResult(status, answer, meter.turns, round(meter.usd, 6),
+                                 dict(self._notes), self._meter_line)

@@ -101,6 +101,27 @@ def _build_function_declaration(client: Any, name: str, handler: Any) -> Any:
 # Temporal Activities (guarded import)
 # ---------------------------------------------------------------------------
 
+def classify_gemini_error(exc: BaseException) -> BaseException:
+    """Map a google-genai exception to a Temporal-aware error.
+
+    4xx other than 408/429 -> non-retryable ApplicationError; anything else is
+    returned unchanged (Temporal retries it). Pattern from temporal-agent-kit
+    ``translate_gemini_errors`` (4b8798d).
+    """
+    code = getattr(exc, "code", None)
+    if not isinstance(code, int):
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(code, int) and 400 <= code < 500 and code not in (408, 429):
+        try:
+            from temporalio.exceptions import ApplicationError
+        except ImportError:  # pragma: no cover
+            return exc
+        return ApplicationError(
+            f"Gemini {code}: {exc}", type=f"GeminiHTTP{code}", non_retryable=True
+        )
+    return exc
+
+
 try:
     from collections.abc import Sequence
 
@@ -160,11 +181,16 @@ try:
             http_options=HttpOptions(timeout=60_000),
         )
 
-        response = client.models.generate_content(
-            model=request.model,
-            contents=request.contents,
-            config=config,
-        )
+        try:
+            response = client.models.generate_content(
+                model=request.model,
+                contents=request.contents,
+                config=config,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # A 4xx other than 408/429 will fail identically on retry (bad
+            # request, auth, unknown model): stop Temporal retrying it forever.
+            raise classify_gemini_error(exc) from exc
 
         # Extract structured response
         text = ""
