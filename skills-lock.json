@@ -1,147 +1,182 @@
 {
-  "version": 1,
   "skills": {
     "api-design": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "350deab9c73bd3ad9d57a46098d7b7ca5e6f06c913d535278041c937d8271ad1",
       "skillPath": "skills/api-design/SKILL.md",
-      "computedHash": "a98c820776620c28800f9c8c982c68ce1f49ca8ca2465aa1a5f0d658c1a8a114"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "architecture-diagram": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "b4160d41a5fbe9802aceeb18e18edf131f5b17713b1b269378774bf6ed3c55ae",
       "skillPath": "skills/architecture-diagram/SKILL.md",
-      "computedHash": "882b5c493dd2445770294fae14ed82b29f407c5b75f135d3cad8e0b29d152375"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "autoresearch": {
+      "computedHash": "",
       "source": "proyecto26/autoresearch-ai-plugin",
-      "sourceType": "github",
-      "computedHash": "4818f5a009270d2e7d1ed018e9a3540635746c5b60bbc959a72f8ada4f8c0de5"
+      "sourceType": "github"
     },
     "autoresearch-ml": {
+      "computedHash": "",
       "source": "proyecto26/autoresearch-ai-plugin",
-      "sourceType": "github",
-      "computedHash": "f5db791ddd43a85af4c8d24a2aeeabd4f1745721870e0eb6678e32c4cb9c4eab"
+      "sourceType": "github"
     },
     "back-of-the-envelope": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "fc8f6f1b34e9ea8545b3acf3a325aa70bfaee12d2400505d7c52de6a2372c4c3",
       "skillPath": "skills/back-of-the-envelope/SKILL.md",
-      "computedHash": "bf3e204b8acff34c4c829dd5088c11d6c185f5c4f344a7a234fc0152398c2fd0"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "blob-store": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "a05128cfdf07131c3ae1a5273453ce09ca1c3b128ce1f45a36510ea94055ec21",
       "skillPath": "skills/blob-store/SKILL.md",
-      "computedHash": "b23df7a43a42b490c71a653451e3feafabf7b647e30b190313bab4c9b7d9231c"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "caching": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "b411010fba336e33dbdf232fb3c9d2f703fe9dda1d288318a2caf53a5d5febac",
       "skillPath": "skills/caching/SKILL.md",
-      "computedHash": "0c430ded7174f9d580c6ef28d5ef1eb9943e9d976b4f424d6d26ce9d5a58689f"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "consistency-coordination": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "b790aafe7bf5f726c4a958ed8c2ebb6d5087a5b3f8981fa824c2e5ce3de0c377",
       "skillPath": "skills/consistency-coordination/SKILL.md",
-      "computedHash": "6b18bec37aa9fb35fa2cde48bfaf6171a95c30dba3cac058311864fdc9480d8e"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "content-delivery": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "9f51c3e678f3ea232523b9060c5314001659c5547ace39efde2078e82367c0bf",
       "skillPath": "skills/content-delivery/SKILL.md",
-      "computedHash": "4e4dd4752e1c4e7c0c56a3b62144856962d9112f0a0aa96f5f8fada72ed2acae"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "data-storage": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "26643bc47de42baeb8901bb52dc20dfe82fe7a1a4047531d466614939bf3d348",
       "skillPath": "skills/data-storage/SKILL.md",
-      "computedHash": "1acff4d72968622ee885dccf079af92502d907ca9c74c6aab4939af7cd37bb8e"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "distributed-logging": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "2d9808d6eff256a08bf457ad64cc54bdc72ad969b30709c786a65a586f894a73",
       "skillPath": "skills/distributed-logging/SKILL.md",
-      "computedHash": "11b709a85666c9157ac33826fe8ff36fa7000f441e1f981aede28265e816cf1e"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "distributed-search": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "03d0faddcc46dbe31385bfccf00a1ce1ecd73abe337fd2699c4b57afa5270956",
       "skillPath": "skills/distributed-search/SKILL.md",
-      "computedHash": "1c82c304bd2c037db38ca9be57222eeac5b5af27f30041e002dd5320f906788a"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "dns": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "01a270ff6773faddf5ce6d9d8033d8a665dd414b6a4a7c28a1008960bbe60b09",
       "skillPath": "skills/dns/SKILL.md",
-      "computedHash": "edd4da00c2ee7cda11d59173c2073b6726477c220652f2d63c2b2cde7dfcd2a8"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
+    },
+    "github-stacked-prs": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "3b1ac403ea40531eb76aecbdb91ec5d9511ba88abe0311db4231d75999ef1519",
+      "skillPath": "skills/github-stacked-prs/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
+    },
+    "github-writing-templates": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "cc47b66063498f5e183a8edb89053b0e70bce2536f0dfdcf3f40729b995ae082",
+      "skillPath": "skills/github-writing-templates/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
     },
     "load-balancing": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "a806c615d6b83af35c3b1539927d1eec3e5ea95f6726fe295df9843c317ea2a2",
       "skillPath": "skills/load-balancing/SKILL.md",
-      "computedHash": "e54e64f1c82c1c66c1a59d308dbd551ad9c90d4c32544873a0031e3ef66410ed"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "messaging-streaming": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "0c79e739ab881b35b50446a0ee2bb40977f37890558e4ceacdd5e00364a5ee5f",
       "skillPath": "skills/messaging-streaming/SKILL.md",
-      "computedHash": "f2cea539f10896e44fa7af40d8e6984a22a35f42b393b31a243f306fb5069cbe"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "observability": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "a133ef124c6b6c317c1ec57524f20af64c37b8d0b17f7f2b7e4a3a93e1d7b70a",
       "skillPath": "skills/observability/SKILL.md",
-      "computedHash": "de85f35d6b1a237906b10950dfd2f9ac88900c21158ccb95896cc1a534c7ce6a"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
+    },
+    "player-one": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "7375890fbbe426187ab3bcbb0b82a6900b36aaefe0b68b86b0c9b1e77edf6e1f",
+      "skillPath": "skills/player-one/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
+    },
+    "player-two": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "aa33f0ec5f81f299b72091f0530418a8c7fb10e2b794391c77f4c53a5c59badf",
+      "skillPath": "skills/player-two/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
     },
     "requirements-scoping": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "4db80f045cb1c7729e751e93b904052367f041112138c439b790e50417643674",
       "skillPath": "skills/requirements-scoping/SKILL.md",
-      "computedHash": "001330d03744fbfdd8d2a7e0650c685edacffb462be0d199af5ec7e77851a09c"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "resilience-failure": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "7339751581a9dceddeec762b235f0b8ea3584fde528a17f7dd24bfa1ba8edd4e",
       "skillPath": "skills/resilience-failure/SKILL.md",
-      "computedHash": "fe1dbfc855aa3dd8208eaae9849cefa758e577cd0715a0fdd1906a59669d3cf5"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "scaling-evolution": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "04deb04a4bf3f23880884f3810b4a1bff3de1658d4b04adbebc8df13a18261cc",
       "skillPath": "skills/scaling-evolution/SKILL.md",
-      "computedHash": "f0e570511ed6fefdbd6f63c214d744eb0550aa53c50615a217ec14963268bdfe"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
+    },
+    "security-audit": {
+      "commit": "ff8913ca900023b4b50b7d0db54fb9c321d7d29f",
+      "computedHash": "df23e2827245d1e3128c698319ab88fbda0837053ba5d91ef08df8e4bb3211f7",
+      "skillPath": "skills/security-audit/SKILL.md",
+      "source": "cloudflare/security-audit-skill",
+      "sourceType": "github"
     },
     "sequencer": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "84b1a7cd5e27cd56b63bfa6a140b6660e659dd21bc4e95b1f61c2f191de75c66",
       "skillPath": "skills/sequencer/SKILL.md",
-      "computedHash": "40fc492ae45f12e79c331aa19baac9485ebf7932e2f07382ffef20b5fdc58d17"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "service-decomposition": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "20b11ef0cb9c833581b9d0e2f7b968c4a70a7ae80e0ec7a018650d735b737487",
       "skillPath": "skills/service-decomposition/SKILL.md",
-      "computedHash": "386cddb393e8754c0359119995b4f4892941113d7426df0a1826292fee1bbcb1"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "sharded-counters": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "93fb320a6a51550c3eb0e4dd155d6d00ade7fe0cbbdcbe290d97841e035bc34d",
       "skillPath": "skills/sharded-counters/SKILL.md",
-      "computedHash": "cc2b29b33645562b0531230c6f4d037292711d428d392b714f9ba73e944a6c6f"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "system-design": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "23d43dcc82a6698e4fef03bbe97339633c6d3b319c305722ab8c6668a78e9368",
       "skillPath": "skills/system-design/SKILL.md",
-      "computedHash": "365c1cc3d77b9d032425b646d8dea2aae2a1cb45cdcb82f438cca45b1502d68e"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     },
     "task-scheduling": {
-      "source": "proyecto26/system-design-skills",
-      "sourceType": "github",
+      "computedHash": "030b7e38b052c03e40e340e7eb72f96b74884dc6bebe263dc63021ff70a7940a",
       "skillPath": "skills/task-scheduling/SKILL.md",
-      "computedHash": "a19aea8779ce457e73764fe9e84fd198051f7ede7bae33009b0c018b01cdd793"
+      "source": "proyecto26/system-design-skills",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }
