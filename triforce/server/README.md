@@ -63,6 +63,21 @@ Server → client, per connection:
 
 Connections are stateless: no resume or replay after reconnect.
 
+## Allowed origins
+
+Any page in a browser on this machine can try to open the WebSocket, and
+browsers do not block that: the server refuses the handshake (HTTP 403) unless
+the `Origin` is known. Defaults: `http://127.0.0.1:5173`, `http://localhost:5173`
+(Vite dev), the same hosts on `:4173` (preview), and `file://` for the packaged
+desktop shell. A client that sends no `Origin` (a script, the selftest) is
+accepted. `DANTE_UI_ALLOWED_ORIGINS` (comma-separated) replaces the list.
+
+`file://` is also the origin of any HTML file opened from disk, so it is left
+out by default when `DANTE_CHAT_BACKEND=durablehand`: the packaged desktop app
+then falls back to its demo persona unless you add `file://` to
+`DANTE_UI_ALLOWED_ORIGINS`. A refused origin looks like "server unreachable" in
+the UI; the server log names the origin it refused.
+
 ## DurableHand task path (opt-in)
 
 With `DANTE_CHAT_BACKEND=durablehand`, each `chat.send` starts one
