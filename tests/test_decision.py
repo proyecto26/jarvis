@@ -333,7 +333,10 @@ def test_absolute_paths_inside_workdir_are_fine(tmp_path):
     assert not is_auto_allowable(f"cat {inside}")[0]  # unknown workdir: fail closed
 
 
-def test_windows_backslash_paths_are_not_mangled(tmp_path):
+def test_windows_backslash_paths_are_not_mangled(tmp_path, monkeypatch):
+    from triforce.decision import shell_policy as sp
+
+    monkeypatch.setattr(sp, "_posix_shell", lambda: False)  # these are PowerShell paths
     wd = str(tmp_path)
     assert not is_auto_allowable(r"cat C:\Windows\win.ini", wd)[0]
     assert not is_auto_allowable(r"Get-Content C:secret.txt", wd)[0]  # drive-relative
@@ -435,3 +438,14 @@ def test_backslash_is_refused_where_the_shell_is_bash(cmd, tmp_path, monkeypatch
     assert not ok and "backslash" in why
     monkeypatch.setattr(sp, "_posix_shell", lambda: False)  # PowerShell: a separator
     assert sp.is_auto_allowable(r"ls sub\x", str(tmp_path))[0]
+
+
+@pytest.mark.parametrize("cmd", ["ls .*", "ls -la .*/.*", "du -sh .*", "ls sub/.*",
+                                 "ls .hidden*"])
+def test_dot_wildcard_is_refused(cmd, tmp_path):
+    """Before bash 5.2 ``.*`` also matches ``..``, so the listing leaves the folder."""
+    (tmp_path / "sub").mkdir()
+    ok, why = is_auto_allowable(cmd, str(tmp_path))
+    assert not ok and "wildcard" in why
+    assert is_auto_allowable("ls *.py", str(tmp_path))[0]
+    assert is_auto_allowable("ls sub/a.*", str(tmp_path))[0]

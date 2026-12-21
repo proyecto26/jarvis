@@ -97,6 +97,10 @@ def _operand_problem(token: str, workdir: str) -> str | None:
         return "has a backslash, which bash treats as an escape"
     if not _OPERAND_RE.match(token):
         return f"argument {token!r} has characters outside the plain path/pattern set"
+    if any(part.startswith(".") and "*" in part for part in re.split(r"[\\/]", token)):
+        # Before bash 5.2 (macOS ships 3.2) ``.*`` also matches ``.`` and ``..``,
+        # so ``ls .*`` lists the parent folder.
+        return "has a wildcard in a dot-name, which older bash expands to the parent folder"
     if _escapes_workdir(token, workdir):
         return "references a path outside the working directory"
     real = _resolved(token, workdir)

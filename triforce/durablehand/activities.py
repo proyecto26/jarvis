@@ -117,7 +117,9 @@ def sandbox_ttl_s() -> int:
         return 14400
 
 
-_USER_RE = re.compile(r"^[1-9]\d*:\d+$")  # numeric uid:gid, uid never 0
+#: Numeric uid:gid, neither of them 0: with gid 0 a command could leave a file
+#: that is setgid to the root group in the mounted folder.
+_USER_RE = re.compile(r"^[1-9]\d*:[1-9]\d*$")
 
 
 def sandbox_user() -> str | None:
@@ -140,7 +142,7 @@ def sandbox_user_problem() -> str:
     if user is None or _USER_RE.match(user):
         return ""
     return ("the sandbox would run as root or as an invalid user; set "
-            "DURABLEHAND_SANDBOX_USER to a numeric non-root uid:gid that can write "
+            "DURABLEHAND_SANDBOX_USER to a numeric uid:gid, neither of them 0, that can write "
             "to the working directory")
 
 

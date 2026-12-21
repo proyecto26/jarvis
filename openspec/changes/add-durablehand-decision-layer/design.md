@@ -240,3 +240,8 @@ found them incomplete. Corrected in the same round:
 Known limit: the removal is an activity and needs a worker. If no worker
 returns, a command with an unknown outcome can keep running until the
 container's TTL (`DURABLEHAND_SANDBOX_TTL_S`, default 4 hours).
+
+Player 2's review of `33e3051` added two corrections: the host allowlist
+refuses a wildcard in a dot-name (`ls .*` lists the parent folder on bash
+before 5.2), and the sandbox user's gid may not be 0 either (a file could be
+left setgid to the root group).

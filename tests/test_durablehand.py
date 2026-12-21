@@ -549,6 +549,8 @@ class TestSandbox:
         from triforce.durablehand import activities as a
 
         monkeypatch.delenv("DURABLEHAND_SANDBOX_NETWORK", raising=False)
+        monkeypatch.delenv("DURABLEHAND_SANDBOX_USER", raising=False)
+        monkeypatch.setattr(a, "sandbox_user", lambda: "1234:1234")  # also on a root runner
         argv = a.sandbox_start_argv(str(tmp_path), "n1")
         assert argv[:4] == ["docker", "run", "--detach", "--rm"]
         assert argv[argv.index("--network") + 1] == "none"
@@ -566,13 +568,14 @@ class TestSandbox:
         assert "--user" not in a.sandbox_start_argv(str(tmp_path), "n1")
         if hasattr(os, "getuid"):
             monkeypatch.undo()
+            monkeypatch.delenv("DURABLEHAND_SANDBOX_USER", raising=False)
             assert a.sandbox_user() == f"{os.getuid()}:{os.getgid()}"
         # a root worker must not hand the container root either
         monkeypatch.setattr(a, "sandbox_user", lambda: "0:0")
         assert "root" in a.sandbox_user_problem()
         with pytest.raises(ValueError):
             a.sandbox_start_argv(str(tmp_path), "n1")
-        for bad in ("0:1000", "nobody", "1000", "1000:1000,x"):
+        for bad in ("0:1000", "1000:0", "nobody", "1000", "1000:1000,x"):
             monkeypatch.setattr(a, "sandbox_user", lambda bad=bad: bad)
             assert a.sandbox_user_problem()
         monkeypatch.setattr(a, "sandbox_user", lambda: None)
@@ -611,6 +614,11 @@ class TestSandbox:
 
         monkeypatch.setenv("DURABLEHAND_SANDBOX", "docker")
         monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
+        monkeypatch.setattr(a, "sandbox_user", lambda: "0:0")  # a root worker is refused
+        d = await ActivityEnvironment().run(
+            a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path), 5))
+        assert d.verdict == "deny" and "root" in d.reason
+        monkeypatch.setattr(a, "sandbox_user", lambda: "1234:1234")
         d = await ActivityEnvironment().run(
             a.dh_assess_shell, a.ShellRequest("rm -rf / | cat", str(tmp_path), 5))
         assert d.verdict == "allow" and not d.read_only
@@ -633,6 +641,9 @@ class TestSandbox:
         monkeypatch.setenv("DURABLEHAND_SANDBOX_IMAGE", "bash:3.2")
         monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
         monkeypatch.setenv("SECRET_ON_HOST", "leak-me")
+        if hasattr(os, "getuid") and os.getuid() == 0:  # a root runner names a user
+            monkeypatch.setenv("DURABLEHAND_SANDBOX_USER", "65534:65534")
+            os.chown(tmp_path, 65534, 65534)
         (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
         run = lambda c, t=60: ActivityEnvironment().run(  # noqa: E731
             a.dh_run_shell, a.ShellRequest(c, str(tmp_path), t))
@@ -643,9 +654,10 @@ class TestSandbox:
         r = await run("echo [$SECRET_ON_HOST]; ls /c /mnt/c /Users 2>&1; id -u")
         assert "leak-me" not in r.output and r.output.count("No such file") == 3
         if a.sandbox_user():  # POSIX host: the worker's uid, never root
-            assert r.output.strip().splitlines()[-1] == str(os.getuid()) != "0"
+            uid = a.sandbox_user().split(":")[0]
+            assert r.output.strip().splitlines()[-1] == uid != "0"
             st = os.stat(tmp_path / "b.txt")
-            assert st.st_uid == os.getuid() and not st.st_mode & 0o4000
+            assert str(st.st_uid) == uid and not st.st_mode & 0o4000
         r = await run("wget -q -T 3 -O - http://example.com; echo rc=$?")
         assert "rc=0" not in r.output                               # no network
         try:
