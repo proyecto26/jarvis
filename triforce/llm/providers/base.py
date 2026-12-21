@@ -21,6 +21,9 @@ class ProviderResponse:
     raw: dict = field(default_factory=dict)
     provider: str = ""
     model_id: str = ""
+    #: Token usage when the provider reports it:
+    #: ``{"input": int, "output": int, "cached": int}``. Empty when unknown.
+    usage: dict = field(default_factory=dict)
 
 
 class Provider(ABC):

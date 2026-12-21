@@ -127,11 +127,19 @@ class Registry:
         is_cloud_allowed: bool = True,
         requires_tools: bool = False,
         requires_vision: bool = False,
+        include_direct: bool = False,
     ) -> list[Model]:
-        """Pre-filter models by hard constraints. Returns ordered by latency."""
+        """Pre-filter models by hard constraints. Returns ordered by latency.
+
+        Models tagged ``scope:direct`` are reachable only by explicit id (e.g.
+        DurableHand, the decision layer): their provider is not wired into the
+        ADK agents yet, so the router must never pick them automatically.
+        """
         self.load()
         out: list[Model] = []
         for m in self._models.values():
+            if "scope:direct" in m.tags and not include_direct:
+                continue
             if m.is_local and not is_local_allowed:
                 continue
             if (not m.is_local) and not is_cloud_allowed:
