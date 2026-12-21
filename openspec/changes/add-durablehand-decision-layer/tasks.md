@@ -43,4 +43,7 @@
 - [x] 7.4 Sandbox boundary for approved commands (Docker, first cut: design §13)
 - [ ] 7.5 Calibration set for the decision model (≥200 labelled commands)
 - [ ] 7.6 Route the UI chat path through the Judge/gate
+- [x] 7.8 UI chat can hand a message to a sandboxed DurableHand task
+      (`DANTE_CHAT_BACKEND=durablehand`, `require_sandbox`, `progress` query).
+      The Judge is still not in this path: 7.6 stays open.
 - [ ] 7.7 Kev-4B via llama.cpp `llama serve` as the primary System-One backend

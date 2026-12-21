@@ -58,7 +58,6 @@ async def start_worker() -> None:
     # can reach the namespace could start workflows and send approvals) unless
     # DURABLEHAND_ALLOW_REMOTE=1 acknowledges that risk.
     import os
-    import socket
 
     runners = [worker.run()]
     if durablehand_allowed(os.environ, Config.TEMPORAL_ADDRESS):
@@ -71,9 +70,9 @@ async def start_worker() -> None:
         else:
             # Host-affine queue: shell state, localhost model servers and the
             # desktop belong to THIS machine.
-            dh_queue = os.getenv(
-                "DURABLEHAND_TASK_QUEUE", f"jarvis-durablehand-{socket.gethostname().lower()}"
-            )
+            from triforce.durablehand.core import durablehand_task_queue
+
+            dh_queue = durablehand_task_queue()
             runners.append(
                 Worker(client, task_queue=dh_queue, workflows=[DurableHandWorkflow],
                        activities=DH_ACTIVITIES, max_concurrent_activities=4).run()

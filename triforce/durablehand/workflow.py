@@ -67,6 +67,9 @@ class DurableHandInput:
     profile: str | None = None  # override: freehand | scaffold
     budget: Budget = field(default_factory=Budget)
     approval_timeout_minutes: float = 10.0
+    # Refuse to run unless the worker runs commands in the container sandbox.
+    # Set by callers with no approval path of their own (the UI chat).
+    require_sandbox: bool = False
 
 
 @dataclass
@@ -81,6 +84,7 @@ class DurableHandResult:
 
 _LLM_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
 _ONCE = RetryPolicy(maximum_attempts=1)
+_PROGRESS_KEEP = 200
 
 
 @workflow.defn
@@ -98,11 +102,18 @@ class DurableHandWorkflow:
         self._needs_inspection = False
         self._sandbox = False
         self._sandbox_dirty = False  # a container that may still run an old command
+        self._progress: list[str] = []  # short human-readable steps, oldest dropped
+        self._progress_total = 0
 
     # -- observability ------------------------------------------------------
     @workflow.query
     def meter(self) -> str:
         return self._meter_line
+
+    @workflow.query
+    def progress(self) -> dict:
+        """Steps so far: ``total`` ever recorded and the most recent ``lines``."""
+        return {"total": self._progress_total, "lines": list(self._progress)}
 
     @workflow.query
     def notes(self) -> dict[str, str]:
@@ -111,6 +122,12 @@ class DurableHandWorkflow:
     @workflow.query
     def pending_approval(self) -> dict | None:
         return self._pending_approval
+
+    def _step(self, text: str) -> None:
+        line = " ".join(str(text).split())
+        self._progress.append(line if len(line) <= 200 else line[:197] + "...")
+        self._progress_total += 1
+        del self._progress[:-_PROGRESS_KEEP]
 
     # -- human / Judge approval of an escalated command ----------------------
     @workflow.signal
@@ -142,6 +159,13 @@ class DurableHandWorkflow:
             start_to_close_timeout=timedelta(seconds=30), retry_policy=_LLM_RETRY,
         )
         self._sandbox = info.sandbox_network is not None
+        if inp.require_sandbox and not self._sandbox:
+            return self._result(
+                "error",
+                "This task requires the container sandbox, and the worker is not "
+                "running with DURABLEHAND_SANDBOX=docker. Nothing was run.",
+                Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp()),
+            )
         if not self._sandbox:
             return await self._loop(inp, info)
         try:
@@ -236,10 +260,22 @@ class DurableHandWorkflow:
                         barrier = "an earlier command in this turn has an uncertain outcome"
                 self._history.append({"role": "tool", "tool_call_id": call["id"],
                                       "name": call["name"], "content": result})
+                self._step_for(call, result)
 
             self._meter_line = meter.status_line(workflow.now().timestamp(), info.context_window)
             # The meter rides on the last tool result so every provider sees it.
             self._history[-1]["content"] += "\n" + self._meter_line
+
+    def _step_for(self, call: dict, result: str) -> None:
+        """One progress line per tool call: what was asked and how it ended."""
+        args = call.get("args") or {}
+        outcome = result.split("\n", 1)[0]
+        if call.get("name") == "shell":
+            self._step(f"$ {args.get('command', '')}  ->  {outcome}")
+        elif call.get("name") == "memory":
+            self._step(f"note {args.get('op', '')} {args.get('key', '')}".rstrip())
+        else:
+            self._step(f"{call.get('name')}: {outcome}")
 
     def _remaining_s(self, meter: Meter, budget: Budget) -> float | None:
         if budget.max_minutes is None:
@@ -300,6 +336,7 @@ class DurableHandWorkflow:
             self._approval = None
             self._pending_approval = {"call_id": nonce, "command": command,
                                       "workdir": inp.workdir, "reason": gate.reason}
+            self._step(f"waiting for approval: {command}")
             # Never let one approval wait consume the whole time budget.
             wait_s = inp.approval_timeout_minutes * 60
             if remaining is not None:
@@ -333,6 +370,7 @@ class DurableHandWorkflow:
         req.timeout_s = clamp_timeout(req.timeout_s, profile,  # type: ignore[arg-type]
                                       self._remaining_s(meter, inp.budget))
 
+        self._step(f"running: {command}")
         try:
             res: ShellResult = await workflow.execute_activity(
                 dh_run_shell, req,

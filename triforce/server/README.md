@@ -63,6 +63,29 @@ Server → client, per connection:
 
 Connections are stateless: no resume or replay after reconnect.
 
+## DurableHand task path (opt-in)
+
+With `DANTE_CHAT_BACKEND=durablehand`, each `chat.send` starts one
+`DurableHandWorkflow` and the reply streams its progress lines (`› $ command
+-> exit 0`) followed by the answer and the harness meter line.
+
+Server environment:
+
+- `DANTE_CHAT_MODEL` — model id from `triforce/llm/models.yaml` (required).
+- `DANTE_CHAT_WORKDIR` — absolute folder the agent works in (required).
+- `DANTE_CHAT_MAX_TURNS` (default 30), `DANTE_CHAT_MAX_MINUTES` (default 20).
+
+It needs a Temporal server and a worker on the same machine started with
+`DURABLEHAND_ENABLED=1`, `DURABLEHAND_SANDBOX=docker` and the same folder in
+`DURABLEHAND_WORKDIRS`.
+
+The chat has no approval flow and does not pass through the Judge, so these
+tasks are started with `require_sandbox`: a worker that is not in sandbox mode
+refuses the task and runs nothing. The folder is mounted writable, so point it
+at a git repository or a copy. `chat.cancel` and a dropped connection cancel
+the task. Each message is a new task; the last three exchanges of the
+connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
+
 ## Real Executor vs simulated
 
 At connection time the server picks a responder (`triforce/server/executor.py`):

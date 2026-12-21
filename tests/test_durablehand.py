@@ -675,3 +675,50 @@ class TestSandbox:
         left = subprocess.run(["docker", "ps", "-aq", "--filter", "name=durablehand-"],
                               capture_output=True, text=True).stdout.strip()
         assert left == ""
+
+
+# ---------------------------------------------------------------------------
+# Progress query and the sandbox requirement (used by the UI chat)
+# ---------------------------------------------------------------------------
+
+
+async def test_progress_query_lists_each_step(env):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("c1", "memory", op="set", key="plan", text="x"),
+                           call("c2", "shell", command="ls"),
+                           call("c3", "shell", command="rm -rf /")], {}, "lmstudio"),
+        LLMTurnResult("done", [], {}, "lmstudio"),
+    ]
+    RAN.clear()
+    q = f"dh-{uuid.uuid4()}"
+    async with _worker(env, q):
+        h = await env.client.start_workflow(DurableHandWorkflow.run,
+                                            DurableHandInput(task="t", model_id="m"),
+                                            id=f"wf-{uuid.uuid4()}", task_queue=q)
+        await h.result()
+        snap = await h.query(DurableHandWorkflow.progress)
+    assert snap["total"] == 4
+    assert snap["lines"] == [
+        "note set plan",
+        "running: ls",
+        "$ ls -> exit 0",
+        "$ rm -rf / -> refused by safety gate: destructive",
+    ]
+
+
+async def test_require_sandbox_refuses_a_host_worker(env):
+    SCRIPT[:] = [LLMTurnResult("", [call("c1", "shell", command="ls")], {}, "lmstudio")]
+    RAN.clear()
+    res = await run_wf(env, DurableHandInput(task="t", model_id="m", require_sandbox=True))
+    assert res.status == "error" and "requires the container sandbox" in res.answer
+    assert RAN == [] and len(SCRIPT) == 1  # no model call, no command
+
+
+async def test_require_sandbox_runs_on_a_sandboxed_worker(env):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("c1", "shell", command="ls")], {}, "lmstudio"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    RAN.clear()
+    res = await run_wf(env, DurableHandInput(task="t", model_id="boxed", require_sandbox=True))
+    assert res.status == "done" and RAN == ["ls"]

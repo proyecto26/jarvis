@@ -242,6 +242,8 @@ class Connection:
                 chunk = await self._next_chunk(stream, cancel_waiter)
                 if chunk is None:
                     break
+                if not chunk:
+                    continue  # keep-alive from a long-running responder
                 if first:
                     await self._set_agent_state("speaking")
                     first = False
