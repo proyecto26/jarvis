@@ -12,6 +12,7 @@ or reach the network.
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shlex
 
@@ -84,7 +85,16 @@ def _resolved(token: str, workdir: str) -> str | None:
         return None
 
 
+def _posix_shell() -> bool:
+    """The host shell is bash everywhere but Windows (see ``shell_argv``)."""
+    return platform.system() != "Windows"
+
+
 def _operand_problem(token: str, workdir: str) -> str | None:
+    if "\\" in token and _posix_shell():
+        # bash reads a backslash as an escape, not a separator: ``ls .\.`` lists
+        # the parent folder while the path checks below see ``.``.
+        return "has a backslash, which bash treats as an escape"
     if not _OPERAND_RE.match(token):
         return f"argument {token!r} has characters outside the plain path/pattern set"
     if _escapes_workdir(token, workdir):

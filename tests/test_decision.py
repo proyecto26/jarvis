@@ -420,3 +420,18 @@ def test_closed_flag_lists(cmd, tmp_path):
 def test_closed_flag_lists_still_allow_the_basics(cmd, tmp_path):
     (tmp_path / "sub").mkdir()
     assert is_auto_allowable(cmd, str(tmp_path))[0], cmd
+
+
+@pytest.mark.parametrize("cmd", [r"ls .\.", r"ls -la .\./.\.", r"du -sh .\.",
+                                 r"stat .\./outside.txt", r"ls sub\x"])
+def test_backslash_is_refused_where_the_shell_is_bash(cmd, tmp_path, monkeypatch):
+    """bash reads ``.\.`` as ``..``: the path checks would see the folder itself
+    while the shell lists its parent."""
+    from triforce.decision import shell_policy as sp
+
+    (tmp_path / "sub").mkdir()
+    monkeypatch.setattr(sp, "_posix_shell", lambda: True)
+    ok, why = sp.is_auto_allowable(cmd, str(tmp_path))
+    assert not ok and "backslash" in why
+    monkeypatch.setattr(sp, "_posix_shell", lambda: False)  # PowerShell: a separator
+    assert sp.is_auto_allowable(r"ls sub\x", str(tmp_path))[0]

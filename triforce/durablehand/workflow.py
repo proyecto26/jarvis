@@ -8,7 +8,10 @@ resumes from the last *recorded* step. Recovery contract for shell commands
   automatically after a crash;
 - if its outcome is unknown (worker lost, heartbeat/start-to-close timeout,
   cancellation) the model is told so explicitly and must verify state before
-  doing anything else. Foreground processes do not survive worker loss.
+  doing anything else. On the host, foreground processes do not survive worker
+  loss. In the container sandbox a command started by ``docker exec`` does, so
+  the workflow removes the container after an unknown outcome and the next
+  command starts in a fresh one.
 
 Run it on a host-affine task queue (``DURABLEHAND_TASK_QUEUE``): shell state,
 localhost model servers and the desktop belong to one machine.
@@ -90,6 +93,7 @@ class DurableHandWorkflow:
         # Set when a command's outcome is uncertain (worker lost / timed out);
         # cleared only by a later command that completed with a known result.
         self._needs_inspection = False
+        self._sandbox = False
 
     # -- observability ------------------------------------------------------
     @workflow.query
@@ -133,7 +137,8 @@ class DurableHandWorkflow:
             dh_resolve_model, inp.model_id,
             start_to_close_timeout=timedelta(seconds=30), retry_policy=_LLM_RETRY,
         )
-        if info.sandbox_network is None:
+        self._sandbox = info.sandbox_network is not None
+        if not self._sandbox:
             return await self._loop(inp, info)
         try:
             return await self._loop(inp, info)
@@ -328,18 +333,33 @@ class DurableHandWorkflow:
             )
         except ActivityError as exc:
             self._needs_inspection = True
+            reset = ""
+            if self._sandbox:
+                # The command may still be running inside the container: remove
+                # it so nothing keeps changing files next to the next command.
+                try:
+                    await workflow.execute_activity(
+                        dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=90),
+                        retry_policy=RetryPolicy(maximum_attempts=2),
+                    )
+                    reset = (" The sandbox container was removed: anything installed or "
+                             "changed outside /workspace is gone.")
+                except Exception:  # noqa: BLE001
+                    reset = (" The sandbox container could not be removed: the command "
+                             "may still be running in it.")
             return (
                 "OUTCOME UNKNOWN: the command may or may not have run (worker lost or "
                 f"timed out: {exc.cause or exc}). Inspect the current state before "
-                "doing anything else; do not assume it succeeded or failed."
+                "doing anything else; do not assume it succeeded or failed." + reset
             )
         if res.timed_out:
             self._needs_inspection = True
             return ("TIMED OUT: the command was killed and may have partially run. "
                     f"Inspect the current state before continuing.\n{res.output}")
-        if res.exit_code == 0 and gate.verdict == "allow":
-            # Only a successful read-only (auto-allowed) inspection clears the
-            # barrier; a failed, refused or approved-mutating command does not.
+        if res.exit_code == 0 and gate.read_only:
+            # Only a successful read-only inspection clears the barrier; a failed,
+            # refused or mutating command does not. In the sandbox every command
+            # is allowed, so the gate reports read-only separately.
             self._needs_inspection = False
         return f"exit {res.exit_code}\n{res.output}"
 

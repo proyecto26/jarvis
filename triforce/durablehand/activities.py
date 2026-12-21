@@ -75,6 +75,9 @@ class GateDecision:
     verdict: str  # allow | escalate | deny
     reason: str
     destructive: bool = False
+    #: True only for a command the read-only allowlist accepts. A successful
+    #: read-only command is what clears the barrier after an uncertain outcome.
+    read_only: bool = False
 
 
 SANDBOX_WORKDIR = "/workspace"
@@ -113,6 +116,16 @@ def sandbox_ttl_s() -> int:
         return 14400
 
 
+def sandbox_user() -> str | None:
+    """Run container commands as the worker's own user on POSIX. As root, a
+    command could leave a setuid-root file in the mounted folder, and without
+    ``CAP_DAC_OVERRIDE`` root cannot write to a folder the user owns. Docker
+    Desktop on Windows maps ownership itself, so nothing is passed there."""
+    if hasattr(os, "getuid"):
+        return f"{os.getuid()}:{os.getgid()}"
+    return None
+
+
 def sandbox_name(workflow_id: str, run_id: str) -> str:
     """One container per workflow run."""
     import hashlib
@@ -125,8 +138,11 @@ def sandbox_start_argv(workdir: str, name: str) -> list[str]:
     """Start the task's container. It only sleeps; commands arrive by ``docker exec``."""
     if not sandbox_workdir_ok(workdir):
         raise ValueError("working directory path is not safe to mount")
+    user = sandbox_user()
+    # A non-root user has no home in the image; tools that write there use /tmp.
+    as_user = ["--user", user, "--env", "HOME=/tmp"] if user else []
     return [
-        "docker", "run", "--detach", "--rm", "--name", name,
+        "docker", "run", "--detach", "--rm", "--name", name, *as_user,
         "--network", sandbox_network(),
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", os.getenv("DURABLEHAND_SANDBOX_PIDS", "512"),
@@ -253,12 +269,16 @@ async def dh_assess_shell(req: ShellRequest) -> GateDecision:
         if not sandbox_workdir_ok(req.workdir):
             return GateDecision("deny", "working directory path contains characters "
                                         "that are not safe to mount (, = \" or a line break)")
-        return GateDecision("allow", "runs in the container sandbox")
+        from triforce.decision.shell_policy import is_auto_allowable
+
+        read_only, _ = is_auto_allowable(req.command, os.path.abspath(req.workdir))
+        return GateDecision("allow", "runs in the container sandbox", read_only=read_only)
     result = await asyncio.to_thread(
         assess_shell_command, req.command, req.purpose, None, None,
         os.path.abspath(req.workdir), req.task,
     )
-    return GateDecision(result.verdict.value, result.reason, result.destructive)
+    return GateDecision(result.verdict.value, result.reason, result.destructive,
+                        read_only=result.verdict.value == "allow")
 
 
 def workdir_allowed(workdir: str) -> bool:

@@ -205,3 +205,19 @@ whether it is safe to run on the host. The sandbox replaces that question.
   a copy); each command is a new shell, so `cd` and variables do not carry over; with
   the network enabled, the folder's contents can be sent out. Not reviewed by
   Codex yet.
+
+## 14. Revisions after the Player 2 review of `4144f99`
+
+- **Container user.** On POSIX the task container runs as the worker's uid and
+  gid (`--user`, `HOME=/tmp`). As root it could leave a setuid-root file in the
+  mounted folder, and after `--cap-drop ALL` root could not write to a folder
+  the user owns. Docker Desktop on Windows maps ownership, so nothing is passed.
+- **Unknown outcome in the sandbox.** A command started by `docker exec`
+  outlives a lost worker. The workflow now removes the container when a shell
+  activity ends with an unknown outcome, as the timeout path already did.
+- **Recovery barrier.** The gate reports `read_only` separately from the
+  verdict. In the sandbox every command is allowed, but only one the read-only
+  allowlist accepts clears the barrier.
+- **Backslash on POSIX.** The host allowlist refuses an operand with a
+  backslash when the shell is bash, which reads it as an escape (`ls .\.`
+  listed the parent folder).

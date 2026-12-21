@@ -1,5 +1,6 @@
 """DurableHand core + workflow (mocked activities, Temporal time-skipping env)."""
 
+import os
 import uuid
 
 import pytest
@@ -144,7 +145,16 @@ RAN: list = []
 async def fake_resolve(model_id: str) -> ModelInfo:
     provider = "gemini" if model_id == "cloud" else "lmstudio"
     return ModelInfo(model_id, provider, ["tier:local", "role:fast"],
-                     1.0 if model_id == "paid" else 0.0, 8000, provider == "lmstudio")
+                     1.0 if model_id == "paid" else 0.0, 8000, provider == "lmstudio",
+                     sandbox_network="none" if model_id == "boxed" else None)
+
+
+STOPPED: list = []
+
+
+@activity.defn(name="dh_sandbox_stop")
+async def fake_stop(_: str = "") -> None:
+    STOPPED.append(1)
 
 
 @activity.defn(name="dh_llm_turn")
@@ -158,7 +168,9 @@ async def fake_assess(req: ShellRequest) -> GateDecision:
         return GateDecision("deny", "destructive", True)
     if "deploy" in req.command:
         return GateDecision("escalate", "needs approval")
-    return GateDecision("allow", "ok")
+    if "write" in req.command:  # sandbox-style: allowed, but not read-only
+        return GateDecision("allow", "runs in the container sandbox")
+    return GateDecision("allow", "ok", read_only=True)
 
 
 @activity.defn(name="dh_verify_approval")
@@ -190,7 +202,8 @@ async def env():
 
 def _worker(env, q):
     return Worker(env.client, task_queue=q, workflows=[DurableHandWorkflow],
-                  activities=[fake_resolve, fake_llm, fake_assess, fake_shell, fake_verify])
+                  activities=[fake_resolve, fake_llm, fake_assess, fake_shell, fake_verify,
+                              fake_stop])
 
 
 async def run_wf(env, inp):
@@ -311,6 +324,41 @@ async def test_inspection_clears_the_recovery_barrier(env):
     RAN.clear()
     res = await run_wf(env, DurableHandInput(task="t", model_id="m"))
     assert res.status == "done" and RAN == ["ls"]
+
+
+async def test_sandbox_crash_removes_the_container(env):
+    """A command started by `docker exec` outlives a lost worker, so an unknown
+    outcome must not leave it running next to the next command."""
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
+        LLMTurnResult("", [call("b", "shell", command="ls")], {}, "lmstudio"),
+        LLMTurnResult("verified", [], {}, "lmstudio"),
+    ]
+    RAN.clear()
+    STOPPED.clear()
+    res = await run_wf(env, DurableHandInput(task="t", model_id="boxed"))
+    assert res.status == "done" and RAN == ["ls"]
+    assert len(STOPPED) == 2  # once after the unknown outcome, once at the end
+    STOPPED.clear()
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
+        LLMTurnResult("checked", [], {}, "lmstudio"),
+    ]
+    await run_wf(env, DurableHandInput(task="t", model_id="m"))
+    assert STOPPED == []  # host mode has no container to remove
+
+
+async def test_sandbox_write_does_not_clear_the_recovery_barrier(env):
+    """In the sandbox the gate allows everything, so only a command it reports
+    as read-only may clear the barrier after an unknown outcome."""
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
+        LLMTurnResult("", [call("b", "shell", command="write out.txt")], {}, "lmstudio"),
+        LLMTurnResult("looks fine", [], {}, "lmstudio"),
+    ]
+    RAN.clear()
+    res = await run_wf(env, DurableHandInput(task="t", model_id="boxed"))
+    assert res.status == "unknown_outcome" and RAN == ["write out.txt"]
 
 
 def test_durablehand_is_off_by_default_and_local_only():
@@ -484,6 +532,17 @@ class TestSandbox:
         assert argv[-2] == "sleep" and int(argv[-1]) >= 60       # dies on its own
         mounts = [x for x in argv if x.startswith("type=bind")]
         assert len(mounts) == 1 and mounts[0].endswith("target=/workspace")
+        # never root where the host has real uids: no setuid-root file can be left
+        # in the mounted folder, and the user's own folder stays writable
+        monkeypatch.setattr(a, "sandbox_user", lambda: "1234:1234")
+        as_user = a.sandbox_start_argv(str(tmp_path), "n1")
+        assert as_user[as_user.index("--user") + 1] == "1234:1234"
+        assert as_user.index("--user") < as_user.index(a.sandbox_image())
+        monkeypatch.setattr(a, "sandbox_user", lambda: None)
+        assert "--user" not in a.sandbox_start_argv(str(tmp_path), "n1")
+        if hasattr(os, "getuid"):
+            monkeypatch.undo()
+            assert a.sandbox_user() == f"{os.getuid()}:{os.getgid()}"
         ex = a.sandbox_exec_argv("echo hi; rm -rf /", "n1")
         assert ex[-3:] == ["sh", "-c", "echo hi; rm -rf /"]      # one argument, no host shell
         assert a.sandbox_name("w", "r1") != a.sandbox_name("w", "r2")
@@ -518,7 +577,11 @@ class TestSandbox:
         monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
         d = await ActivityEnvironment().run(
             a.dh_assess_shell, a.ShellRequest("rm -rf / | cat", str(tmp_path), 5))
-        assert d.verdict == "allow"
+        assert d.verdict == "allow" and not d.read_only
+        (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+        d = await ActivityEnvironment().run(
+            a.dh_assess_shell, a.ShellRequest("cat a.txt", str(tmp_path), 5))
+        assert d.verdict == "allow" and d.read_only
         # the workdir root rule still applies
         d = await ActivityEnvironment().run(
             a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path.parent), 5))
@@ -543,6 +606,10 @@ class TestSandbox:
         assert (tmp_path / "b.txt").read_text().strip() == "made"   # workdir persists
         r = await run("echo [$SECRET_ON_HOST]; ls /c /mnt/c /Users 2>&1; id -u")
         assert "leak-me" not in r.output and r.output.count("No such file") == 3
+        if a.sandbox_user():  # POSIX host: the worker's uid, never root
+            assert r.output.strip().splitlines()[-1] == str(os.getuid()) != "0"
+            st = os.stat(tmp_path / "b.txt")
+            assert st.st_uid == os.getuid() and not st.st_mode & 0o4000
         r = await run("wget -q -T 3 -O - http://example.com; echo rc=$?")
         assert "rc=0" not in r.output                               # no network
         try:
