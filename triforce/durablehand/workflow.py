@@ -8,10 +8,13 @@ resumes from the last *recorded* step. Recovery contract for shell commands
   automatically after a crash;
 - if its outcome is unknown (worker lost, heartbeat/start-to-close timeout,
   cancellation) the model is told so explicitly and must verify state before
-  doing anything else. On the host, foreground processes do not survive worker
-  loss. In the container sandbox a command started by ``docker exec`` does, so
-  the workflow removes the container after an unknown outcome and the next
-  command starts in a fresh one.
+  doing anything else. Until a read-only inspection succeeds, nothing else runs.
+  On a Windows host, foreground processes die with the worker (Job Object); on
+  a POSIX host they may survive it. In the container sandbox a command started
+  by ``docker exec`` survives too, so the workflow removes the container after
+  an unknown outcome and refuses further commands until the removal is
+  confirmed. That removal is itself an activity: it waits for a worker, and
+  until then the command can keep running, at most for the container's TTL.
 
 Run it on a host-affine task queue (``DURABLEHAND_TASK_QUEUE``): shell state,
 localhost model servers and the desktop belong to one machine.
@@ -94,6 +97,7 @@ class DurableHandWorkflow:
         # cleared only by a later command that completed with a known result.
         self._needs_inspection = False
         self._sandbox = False
+        self._sandbox_dirty = False  # a container that may still run an old command
 
     # -- observability ------------------------------------------------------
     @workflow.query
@@ -273,6 +277,10 @@ class DurableHandWorkflow:
                            clamp_timeout(args.get("timeout_s"), profile, remaining),  # type: ignore[arg-type]
                            str(args.get("purpose", "")), inp.task)
 
+        if self._sandbox_dirty and not await self._reset_sandbox():
+            return ("not run: the sandbox container from a command with an unknown "
+                    "outcome could not be removed, and it may still be changing files. "
+                    "No command runs until it is gone.")
         gate: GateDecision = await workflow.execute_activity(
             dh_assess_shell, req,
             start_to_close_timeout=timedelta(seconds=60),
@@ -280,9 +288,10 @@ class DurableHandWorkflow:
         )
         if gate.verdict == "deny":
             return f"refused by safety gate: {gate.reason}"
-        if gate.verdict == "escalate" and self._needs_inspection:
-            # After an uncertain command only read-only inspection may run: an
-            # approval must not be able to repeat a possibly half-done mutation.
+        if self._needs_inspection and not gate.read_only:
+            # After an uncertain command only read-only inspection may run: neither
+            # an approval nor the sandbox (which allows everything) may repeat a
+            # possibly half-done mutation or destroy the evidence of its outcome.
             return ("not run: a previous command has an unknown outcome. Only a simple "
                     "read-only inspection command can run until the state is verified "
                     "(or an operator sends resolve_recovery).")
@@ -337,16 +346,12 @@ class DurableHandWorkflow:
             if self._sandbox:
                 # The command may still be running inside the container: remove
                 # it so nothing keeps changing files next to the next command.
-                try:
-                    await workflow.execute_activity(
-                        dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=90),
-                        retry_policy=RetryPolicy(maximum_attempts=2),
-                    )
-                    reset = (" The sandbox container was removed: anything installed or "
-                             "changed outside /workspace is gone.")
-                except Exception:  # noqa: BLE001
-                    reset = (" The sandbox container could not be removed: the command "
-                             "may still be running in it.")
+                self._sandbox_dirty = True
+                reset = (" The sandbox container was removed: anything installed or "
+                         "changed outside /workspace is gone."
+                         if await self._reset_sandbox() else
+                         " The sandbox container could not be removed: the command may "
+                         "still be running in it, and no command runs until it is gone.")
             return (
                 "OUTCOME UNKNOWN: the command may or may not have run (worker lost or "
                 f"timed out: {exc.cause or exc}). Inspect the current state before "
@@ -362,6 +367,18 @@ class DurableHandWorkflow:
             # is allowed, so the gate reports read-only separately.
             self._needs_inspection = False
         return f"exit {res.exit_code}\n{res.output}"
+
+    async def _reset_sandbox(self) -> bool:
+        """Remove the task container; True only when its absence was confirmed."""
+        try:
+            await workflow.execute_activity(
+                dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=120),
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        self._sandbox_dirty = False
+        return True
 
     def _result(self, status: str, answer: str, meter: Meter) -> DurableHandResult:
         return DurableHandResult(status, answer, meter.turns, round(meter.usd, 6),

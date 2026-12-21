@@ -150,11 +150,16 @@ async def fake_resolve(model_id: str) -> ModelInfo:
 
 
 STOPPED: list = []
+STOP_FAILS: list = []  # non-empty: removal cannot be confirmed
 
 
 @activity.defn(name="dh_sandbox_stop")
 async def fake_stop(_: str = "") -> None:
     STOPPED.append(1)
+    if STOP_FAILS:
+        from temporalio.exceptions import ApplicationError
+
+        raise ApplicationError("the sandbox container is still present")
 
 
 @activity.defn(name="dh_llm_turn")
@@ -348,9 +353,9 @@ async def test_sandbox_crash_removes_the_container(env):
     assert STOPPED == []  # host mode has no container to remove
 
 
-async def test_sandbox_write_does_not_clear_the_recovery_barrier(env):
-    """In the sandbox the gate allows everything, so only a command it reports
-    as read-only may clear the barrier after an unknown outcome."""
+async def test_sandbox_write_is_refused_behind_the_recovery_barrier(env):
+    """The sandbox gate allows everything, but after an unknown outcome only a
+    command it reports as read-only runs: a write could repeat a half-done change."""
     SCRIPT[:] = [
         LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
         LLMTurnResult("", [call("b", "shell", command="write out.txt")], {}, "lmstudio"),
@@ -358,7 +363,26 @@ async def test_sandbox_write_does_not_clear_the_recovery_barrier(env):
     ]
     RAN.clear()
     res = await run_wf(env, DurableHandInput(task="t", model_id="boxed"))
-    assert res.status == "unknown_outcome" and RAN == ["write out.txt"]
+    assert res.status == "unknown_outcome" and RAN == []
+
+
+async def test_sandbox_blocks_commands_until_removal_is_confirmed(env):
+    """If the container cannot be removed, the old command may still be changing
+    files in it: nothing runs, not even an inspection, until it is gone."""
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("a", "shell", command="crash now")], {}, "lmstudio"),
+        LLMTurnResult("", [call("b", "shell", command="ls")], {}, "lmstudio"),
+        LLMTurnResult("gave up", [], {}, "lmstudio"),
+    ]
+    RAN.clear()
+    STOPPED.clear()
+    STOP_FAILS.append(1)
+    try:
+        res = await run_wf(env, DurableHandInput(task="t", model_id="boxed"))
+    finally:
+        STOP_FAILS.clear()
+    assert res.status == "unknown_outcome" and RAN == []
+    assert len(STOPPED) >= 3  # retried before the next command, never assumed done
 
 
 def test_durablehand_is_off_by_default_and_local_only():
@@ -543,7 +567,19 @@ class TestSandbox:
         if hasattr(os, "getuid"):
             monkeypatch.undo()
             assert a.sandbox_user() == f"{os.getuid()}:{os.getgid()}"
+        # a root worker must not hand the container root either
+        monkeypatch.setattr(a, "sandbox_user", lambda: "0:0")
+        assert "root" in a.sandbox_user_problem()
+        with pytest.raises(ValueError):
+            a.sandbox_start_argv(str(tmp_path), "n1")
+        for bad in ("0:1000", "nobody", "1000", "1000:1000,x"):
+            monkeypatch.setattr(a, "sandbox_user", lambda bad=bad: bad)
+            assert a.sandbox_user_problem()
+        monkeypatch.setattr(a, "sandbox_user", lambda: None)
         ex = a.sandbox_exec_argv("echo hi; rm -rf /", "n1")
+        # git's repository-configured helpers stay off inside the container too
+        assert "GIT_CONFIG_KEY_0=core.fsmonitor" in ex and "GIT_CONFIG_VALUE_0=false" in ex
+        assert "GIT_CONFIG_VALUE_2=/dev/null" in ex
         assert ex[-3:] == ["sh", "-c", "echo hi; rm -rf /"]      # one argument, no host shell
         assert a.sandbox_name("w", "r1") != a.sandbox_name("w", "r2")
 

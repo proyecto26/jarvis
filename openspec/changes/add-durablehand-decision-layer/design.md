@@ -221,3 +221,22 @@ whether it is safe to run on the host. The sandbox replaces that question.
 - **Backslash on POSIX.** The host allowlist refuses an operand with a
   backslash when the shell is bash, which reads it as an escape (`ls .\.`
   listed the parent folder).
+
+A second review of those fixes (seldon with Codex, `request_major_revision`)
+found them incomplete. Corrected in the same round:
+
+- **Removal is confirmed.** `dh_sandbox_stop` fails unless `docker inspect`
+  reports the container gone. While that cannot be confirmed the workflow runs
+  no command at all, and retries the removal before each one.
+- **Recovery admits read-only commands only.** After an unknown outcome a
+  command that is not read-only is refused whatever the verdict, so a sandbox
+  write can no longer run before the state is inspected.
+- **Never root on POSIX.** A worker running as root must name a non-root
+  `DURABLEHAND_SANDBOX_USER=uid:gid`; otherwise the gate denies and nothing starts.
+- **git guard in the container.** `docker exec` receives the same git
+  environment as the host (`core.fsmonitor`, pager and hooks off), because the
+  read-only classification of `git status` relies on it.
+
+Known limit: the removal is an activity and needs a worker. If no worker
+returns, a command with an unknown outcome can keep running until the
+container's TTL (`DURABLEHAND_SANDBOX_TTL_S`, default 4 hours).

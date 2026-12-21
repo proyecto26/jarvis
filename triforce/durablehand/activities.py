@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import subprocess
 from dataclasses import dataclass, field
 from typing import Any
@@ -116,14 +117,31 @@ def sandbox_ttl_s() -> int:
         return 14400
 
 
+_USER_RE = re.compile(r"^[1-9]\d*:\d+$")  # numeric uid:gid, uid never 0
+
+
 def sandbox_user() -> str | None:
     """Run container commands as the worker's own user on POSIX. As root, a
     command could leave a setuid-root file in the mounted folder, and without
     ``CAP_DAC_OVERRIDE`` root cannot write to a folder the user owns. Docker
-    Desktop on Windows maps ownership itself, so nothing is passed there."""
-    if hasattr(os, "getuid"):
-        return f"{os.getuid()}:{os.getgid()}"
-    return None
+    Desktop on Windows maps ownership itself, so nothing is passed there.
+
+    ``DURABLEHAND_SANDBOX_USER=uid:gid`` names the user for a worker that runs
+    as root; see :func:`sandbox_user_problem`."""
+    if not hasattr(os, "getuid"):
+        return None
+    return os.getenv("DURABLEHAND_SANDBOX_USER", "").strip() or f"{os.getuid()}:{os.getgid()}"
+
+
+def sandbox_user_problem() -> str:
+    """Why the sandbox may not start, or "" when its user is acceptable. The
+    container never runs as root on POSIX, also when the worker itself does."""
+    user = sandbox_user()
+    if user is None or _USER_RE.match(user):
+        return ""
+    return ("the sandbox would run as root or as an invalid user; set "
+            "DURABLEHAND_SANDBOX_USER to a numeric non-root uid:gid that can write "
+            "to the working directory")
 
 
 def sandbox_name(workflow_id: str, run_id: str) -> str:
@@ -138,6 +156,8 @@ def sandbox_start_argv(workdir: str, name: str) -> list[str]:
     """Start the task's container. It only sleeps; commands arrive by ``docker exec``."""
     if not sandbox_workdir_ok(workdir):
         raise ValueError("working directory path is not safe to mount")
+    if sandbox_user_problem():
+        raise ValueError(sandbox_user_problem())
     user = sandbox_user()
     # A non-root user has no home in the image; tools that write there use /tmp.
     as_user = ["--user", user, "--env", "HOME=/tmp"] if user else []
@@ -155,7 +175,13 @@ def sandbox_start_argv(workdir: str, name: str) -> list[str]:
 
 
 def sandbox_exec_argv(command: str, name: str) -> list[str]:
-    return ["docker", "exec", "--workdir", SANDBOX_WORKDIR, name, "sh", "-c", command]
+    # The read-only policy counts on git not running repository-configured
+    # helpers (fsmonitor, pager, hooks); the same guard has to hold in the container.
+    from triforce.decision.shell_policy import SAFE_GIT_ENV
+
+    guard = dict(SAFE_GIT_ENV, GIT_CONFIG_VALUE_2="/dev/null")
+    env = [x for k, v in guard.items() for x in ("--env", f"{k}={v}")]
+    return ["docker", "exec", *env, "--workdir", SANDBOX_WORKDIR, name, "sh", "-c", command]
 
 
 async def _docker(*args: str, timeout: float = 120.0) -> tuple[int, str]:
@@ -184,9 +210,17 @@ async def sandbox_ensure(workdir: str, name: str) -> tuple[bool, str]:
 
 @activity.defn
 async def dh_sandbox_stop(_: str = "") -> None:
-    """Remove this workflow run's container (no-op when there is none)."""
+    """Remove this workflow run's container and confirm it is gone. Raises when
+    that cannot be established: the caller must not treat the sandbox as clean."""
     info = activity.info()
-    await _docker("rm", "-f", sandbox_name(info.workflow_id, info.workflow_run_id), timeout=60)
+    name = sandbox_name(info.workflow_id, info.workflow_run_id)
+    await _docker("rm", "-f", name, timeout=60)
+    # `rm -f` also fails for a container that never existed, so its exit code
+    # says nothing; `inspect` answering "no such" is the proof of absence.
+    code, out = await _docker("inspect", "-f", "{{.State.Status}}", name, timeout=30)
+    if not (code not in (0, -1) and "no such" in out.lower()):
+        raise ApplicationError(f"the sandbox container is still present or docker did "
+                               f"not answer: {out[-200:]}")
 
 
 def shell_argv(command: str) -> list[str]:
@@ -269,6 +303,8 @@ async def dh_assess_shell(req: ShellRequest) -> GateDecision:
         if not sandbox_workdir_ok(req.workdir):
             return GateDecision("deny", "working directory path contains characters "
                                         "that are not safe to mount (, = \" or a line break)")
+        if sandbox_user_problem():
+            return GateDecision("deny", sandbox_user_problem())
         from triforce.decision.shell_policy import is_auto_allowable
 
         read_only, _ = is_auto_allowable(req.command, os.path.abspath(req.workdir))
@@ -441,6 +477,8 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
         if not sandbox_workdir_ok(req.workdir):
             return ShellResult("not run: working directory path contains characters that "
                                "are not safe to mount (, = \" or a line break)", exit_code=-2)
+        if sandbox_user_problem():
+            return ShellResult(f"not run: {sandbox_user_problem()}", exit_code=-2)
         info = activity.info()
         container = sandbox_name(info.workflow_id, info.workflow_run_id)
         _, err = await sandbox_ensure(req.workdir, container)
