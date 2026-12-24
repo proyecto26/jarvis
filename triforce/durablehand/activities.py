@@ -36,6 +36,9 @@ class ModelInfo:
     supported: bool
     #: Docker network mode when commands run in the container sandbox, else None.
     sandbox_network: str | None = None
+    #: Context size the model is loaded with, when the server reports it.
+    loaded_context: int | None = None
+    base_id: str = ""  # the provider's name for the model
 
 
 @dataclass
@@ -53,6 +56,11 @@ class LLMTurnResult:
     tool_calls: list[dict]
     usage: dict
     provider: str
+    #: Loaded context of the instance that served this turn; None when unknown.
+    loaded_context: int | None = None
+    finish_reason: str = ""
+    #: The server refused the prompt as longer than its context.
+    overflow: bool = False
 
 
 @dataclass
@@ -271,9 +279,26 @@ async def dh_resolve_model(model_id: str) -> ModelInfo:
     m = get_registry().get(model_id)
     if m is None:
         raise ApplicationError(f"unknown model id {model_id!r}", non_retryable=True)
+    loaded = None
+    if m.provider in SUPPORTED_PROVIDERS:
+        from triforce.llm.providers.registry import get_provider
+
+        loaded = await _loaded_context(get_provider(m.provider), m.base_id)
     return ModelInfo(m.id, m.provider, sorted(m.tags), m.cost_per_1k_tokens_usd,
                      m.context_window, m.provider in SUPPORTED_PROVIDERS,
-                     sandbox_network() if sandbox_enabled() else None)
+                     sandbox_network() if sandbox_enabled() else None, loaded,
+                     m.base_id)
+
+
+async def _loaded_context(provider: Any, served_model: str) -> int | None:
+    lookup = getattr(provider, "loaded_context", None)
+    if lookup is None or not served_model:
+        return None
+    return await asyncio.to_thread(lookup, served_model)
+
+
+#: What LM Studio (llama.cpp) says when even a cut prompt does not fit.
+_TOO_LONG = re.compile(r"exceeds the available context size \((\d+) tokens\)")
 
 
 @activity.defn
@@ -300,6 +325,10 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
         status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(
             exc, "code", None
         )
+        too_long = _TOO_LONG.search(getattr(getattr(exc, "response", None), "text", "") or "")
+        if status == 400 and too_long:
+            return LLMTurnResult("", [], {}, model.provider, int(too_long.group(1)),
+                                 overflow=True)
         if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
             raise ApplicationError(f"{type(exc).__name__}: {exc}", non_retryable=True) from exc
         raise
@@ -310,8 +339,13 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
             "name": fc.get("name", ""),
             "args": fc.get("args") or {},
         })
-    return LLMTurnResult(text=resp.text, tool_calls=calls, usage=dict(resp.usage),
-                         provider=model.provider)
+    raw = resp.raw or {}
+    return LLMTurnResult(
+        text=resp.text, tool_calls=calls, usage=dict(resp.usage), provider=model.provider,
+        # Only the instance named in the response: the same model may be loaded twice.
+        loaded_context=await _loaded_context(provider, raw.get("served_model", "")),
+        finish_reason=raw.get("finish_reason", ""),
+    )
 
 
 @activity.defn

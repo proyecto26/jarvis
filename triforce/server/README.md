@@ -104,6 +104,11 @@ at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
 connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
 
+With an LM Studio model the meter shows the context size the model is loaded
+with, and a task that no longer fits ends with `[context_full]` and how to raise
+it. LM Studio would otherwise drop the middle of the conversation and answer
+anyway. There is no history compaction.
+
 ## Real Executor vs simulated
 
 At connection time the server picks a responder (`triforce/server/executor.py`):

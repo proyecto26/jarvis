@@ -99,6 +99,26 @@ class LMStudioProvider(Provider):
             self._last_health_result = False
         return self._last_health_result
 
+    def loaded_context(self, model_id: str, timeout_s: float = 3.0) -> int | None:
+        """Context size the instance ``model_id`` is loaded with (LM Studio's
+        ``/api/v0/models``). None when unknown: another server, or not loaded."""
+        try:
+            import httpx
+
+            r = httpx.get(
+                f"{self._base_url.removesuffix('/v1')}/api/v0/models",
+                headers=self._headers(),
+                timeout=timeout_s,
+            )
+            r.raise_for_status()
+            for m in r.json()["data"]:
+                if m.get("id") == model_id and m.get("state") == "loaded":
+                    size = m.get("loaded_context_length")
+                    return size if isinstance(size, int) and size > 0 else None
+        except Exception as exc:  # noqa: BLE001 — the size is optional
+            logger.debug("LM Studio context lookup failed: %s", exc)
+        return None
+
     def build_body(
         self,
         model_base_id: str,
@@ -157,7 +177,9 @@ class LMStudioProvider(Provider):
         return ProviderResponse(
             text=text,
             function_calls=function_calls,
-            raw={"finish_reason": choices[0].get("finish_reason", "")},
+            raw={"finish_reason": choices[0].get("finish_reason", ""),
+                 # The loaded instance that answered, which may not be the id asked for.
+                 "served_model": data.get("model", "")},
             provider=self.name,
             model_id=model_base_id,
             usage=usage,

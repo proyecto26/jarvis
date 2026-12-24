@@ -13,6 +13,9 @@ Everything here must be deterministic: it runs inside the Temporal workflow.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, Literal
 
@@ -97,6 +100,93 @@ class Meter:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Context window
+#
+# LM Studio answers 200 to a conversation longer than the loaded context and
+# drops its middle; no request option turns that off. Measured chars per token:
+# code, prose, logs and tables 3-5.5; digit-heavy text (numbers, hashes, uuids)
+# 1-2; separator and space runs 20-60.
+# ---------------------------------------------------------------------------
+
+#: (plain, digit-heavy) chars per token. Stopping ahead leans low: ordinary output
+#: that fits is not refused, and what slips through is caught by ``context_cut``.
+EST_CHARS_PER_TOKEN = (5, 2)
+#: Detecting a cut: the sparsest real text, once long runs are collapsed.
+MAX_CHARS_PER_TOKEN = (8, 2.2)
+CUT_SLACK_TOKENS = 64
+MAX_REPLY_ROOM = 1024
+_LONG_RUN = re.compile(r"(.)\1{15,}", re.S)
+
+
+@dataclass
+class SentPrompt:
+    """The last request whose prompt size the server reported."""
+
+    system: str = ""
+    messages: int = 0  # history messages after the system message
+    tokens: int = 0
+
+
+def reply_room(window: int) -> int:
+    return min(MAX_REPLY_ROOM, window // 8)
+
+
+def _delta(sent: SentPrompt, messages: list[dict],
+           tools: list[dict]) -> tuple[list[str], str, int]:
+    """(added texts, removed text, new messages) since ``sent``. History only grows;
+    the system message changes at its end, where the notes are."""
+    system = messages[0]["content"]
+    keep = len(os.path.commonprefix([sent.system, system]))
+    new = messages[1 + sent.messages:]
+    parts = [system[keep:]]
+    for m in new:
+        parts.append(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
+    if not sent.tokens:
+        parts.append(json.dumps(tools, ensure_ascii=False))
+    return parts, sent.system[keep:], len(new)
+
+
+def _tokens(texts: Iterable[str], chars_per_token: tuple[float, float]) -> int:
+    plain, dense = chars_per_token
+    total = 0.0
+    for text in texts:
+        text = _LONG_RUN.sub(r"\1\1\1\1", text)
+        digits = sum(c.isdigit() for c in text)
+        total += len(text) / (dense if digits * 5 > len(text) * 2 else plain)
+    return int(total)
+
+
+def tokens_needed(sent: SentPrompt, messages: list[dict], tools: list[dict]) -> int:
+    """Estimated prompt tokens of the next request (without room for the reply)."""
+    added, removed, _ = _delta(sent, messages, tools)
+    change = _tokens(added, EST_CHARS_PER_TOKEN) - _tokens([removed], EST_CHARS_PER_TOKEN)
+    return sent.tokens + max(0, change)
+
+
+def context_cut(sent: SentPrompt, messages: list[dict], tools: list[dict],
+                window: int, reported: int) -> bool:
+    """True when the server counted clearly fewer prompt tokens than were sent."""
+    added, removed, new = _delta(sent, messages, tools)
+    # A token is at least one byte: below this bound everything must have fitted.
+    size = sum(len(t.encode("utf-8", "replace")) for t in added)
+    if sent.tokens + size + 8 * (new + 1) < window:
+        return False
+    floor = (sent.tokens - len(removed.encode("utf-8", "replace"))
+             + _tokens(added, MAX_CHARS_PER_TOKEN))
+    return reported < floor - CUT_SLACK_TOKENS
+
+
+def context_full_message(window: int, model: str, why: str) -> str:
+    return (f"Context full: {model} is loaded with {window} tokens, and {why}. "
+            "To raise it, unload the model and load it again with a larger context "
+            f"(`lms unload <identifier>`, then `lms load {model} --context-length "
+            "<tokens>`, or the model's load settings in LM Studio), then run the task "
+            "again.")
 
 
 # ---------------------------------------------------------------------------

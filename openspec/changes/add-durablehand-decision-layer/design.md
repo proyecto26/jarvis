@@ -271,3 +271,30 @@ Cancelling: the final container removal outlasts a cancel but gives up after 10
 minutes, counting the wait for a free worker slot. Past that, the container's own
 4 hour lifetime ends it. A chat task whose start was never confirmed is cancelled
 by its id, because the server may have accepted it.
+
+## 16. Loaded context size
+
+Measured on LM Studio: a prompt of `n_ctx` tokens or more returns HTTP 200 with
+the middle of the conversation dropped (to roughly half the window), and no
+request option turns that off. A message that cannot be dropped returns 400.
+
+- `LMStudioProvider.loaded_context` reads `/api/v0/models`. Each instance is its
+  own id there, and a request for a model key may be served by another
+  identifier, so the size is looked up for the `model` named in each response.
+  Before the first turn only an exact loaded id counts. Anything else is unknown.
+- Unknown size: nothing changes. Known size: it is used for the status line and
+  for three checks that end the task with status `context_full` (or
+  `unknown_outcome` while a command is unverified):
+  1. before a call: last prompt tokens + estimate of the new text + room for the
+     reply (an eighth of the window, at most 1024) exceeds the window;
+  2. after a call: the server counted clearly fewer prompt tokens than were sent
+     (tool calls of that answer are not run);
+  3. the server refused the prompt, or stopped the reply with the window full.
+- The estimate is 5 chars per token (2 for digit-heavy text), with runs of a
+  repeated character collapsed. It leans low to avoid false stops; check 2 covers
+  what slips through, using 8 (2.2) chars per token as the sparsest real text.
+
+Limits: check 2 is a heuristic. A cut that keeps a large new result can go
+unseen when that result is much denser than estimated (non-Latin scripts, mixed
+text just under the digit-heavy mark). A single solid number on gpt-oss (3 chars
+per token) could be read as a cut when near the window.

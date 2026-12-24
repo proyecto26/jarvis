@@ -50,12 +50,17 @@ with workflow.unsafe.imports_passed_through():
     from triforce.durablehand.core import (
         Budget,
         Meter,
+        SentPrompt,
         apply_memory_op,
         build_system_prompt,
         clamp_timeout,
+        context_cut,
+        context_full_message,
         profile_for,
         provider_tools,
         render_messages,
+        reply_room,
+        tokens_needed,
         tool_specs,
     )
 
@@ -76,7 +81,7 @@ class DurableHandInput:
 
 @dataclass
 class DurableHandResult:
-    status: str  # done | budget | error | unknown_outcome
+    status: str  # done | budget | error | unknown_outcome | context_full
     answer: str
     turns: int
     usd: float
@@ -205,6 +210,8 @@ class DurableHandWorkflow:
         profile = profile_for(info.tags, inp.profile)
         tools = provider_tools(info.provider, tool_specs(profile))
         self._history.append({"role": "user", "content": inp.task})
+        window = info.loaded_context  # None: unknown, nothing is checked
+        sent = SentPrompt()
 
         while True:
             stop = self._admission(meter, inp.budget)
@@ -217,24 +224,50 @@ class DurableHandWorkflow:
                 system = build_system_prompt(profile, self._notes, "sh, Linux",
                                              "/workspace", info.sandbox_network)
             llm_timeout = 360.0
+            messages = render_messages(info.provider, system, self._history)
+            if window:
+                need = tokens_needed(sent, messages, tools)
+                if need + reply_room(window) > window:
+                    return self._context_full(
+                        window, info, meter,
+                        f"the next prompt (about {need} tokens) leaves no room for a reply")
             left = self._remaining_s(meter, inp.budget)
             if left is not None:
                 llm_timeout = max(5.0, min(llm_timeout, left))
             turn: LLMTurnResult = await workflow.execute_activity(
                 dh_llm_turn,
-                LLMTurnRequest(info.model_id,
-                               render_messages(info.provider, system, self._history), tools),
+                LLMTurnRequest(info.model_id, messages, tools),
                 start_to_close_timeout=timedelta(seconds=llm_timeout),
                 retry_policy=_LLM_RETRY,
             )
             meter.record(turn.usage)
+            window = turn.loaded_context
             # Provider call ids are untrusted (may repeat): the workflow owns ids.
             for c in turn.tool_calls:
                 self._call_seq += 1
                 c["id"] = f"dh_{self._call_seq}"
             self._history.append({"role": "assistant", "content": turn.text,
                                   "tool_calls": turn.tool_calls})
-            self._meter_line = meter.status_line(workflow.now().timestamp(), info.context_window)
+            self._meter_line = meter.status_line(workflow.now().timestamp(),
+                                                 window or info.context_window)
+
+            # Before anything in the answer is used: it may come from a cut prompt.
+            used = int(turn.usage.get("input") or 0)
+            if window:
+                why = None
+                if turn.overflow:
+                    why = "the server refused the prompt as too long"
+                elif used and context_cut(sent, messages, tools, window, used):
+                    why = (f"the server read only {used} prompt tokens of a longer "
+                           "conversation, so part of it was dropped and the answer "
+                           "was not acted on")
+                elif (turn.finish_reason == "length"
+                      and used + int(turn.usage.get("output") or 0) >= window):
+                    why = "the reply was stopped because the context filled up"
+                if why:
+                    return self._context_full(window, info, meter, why)
+            if used:
+                sent = SentPrompt(system, len(messages) - 1, used)
 
             if not turn.tool_calls:
                 if self._needs_inspection:
@@ -275,7 +308,8 @@ class DurableHandWorkflow:
                                       "name": call["name"], "content": result})
                 self._step_for(call, result)
 
-            self._meter_line = meter.status_line(workflow.now().timestamp(), info.context_window)
+            self._meter_line = meter.status_line(workflow.now().timestamp(),
+                                                 window or info.context_window)
             # The meter rides on the last tool result so every provider sees it.
             self._history[-1]["content"] += "\n" + self._meter_line
 
@@ -434,6 +468,14 @@ class DurableHandWorkflow:
             return False
         self._sandbox_dirty = False
         return True
+
+    def _context_full(self, window: int, info: ModelInfo, meter: Meter,
+                      why: str) -> DurableHandResult:
+        answer = context_full_message(window, info.base_id or info.model_id, why)
+        if self._needs_inspection:
+            return self._result("unknown_outcome", "A command's outcome is unknown and was "
+                                f"never verified. {answer}", meter)
+        return self._result("context_full", answer, meter)
 
     def _result(self, status: str, answer: str, meter: Meter) -> DurableHandResult:
         return DurableHandResult(status, answer, meter.turns, round(meter.usd, 6),
