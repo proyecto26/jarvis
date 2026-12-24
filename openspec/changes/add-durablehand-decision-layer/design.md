@@ -283,6 +283,11 @@ by its id, because the server may have accepted it.
   model. Two loaded models share GPU memory.
 - Fail closed: unavailable model, timeout, invalid JSON, unknown verdict, or
   `ask` without a question ends the task with `error` and a fix.
+- A request longer than the loaded context is refused, not cut. Measured on
+  LM Studio with `gpt-oss-20b` and `nemotron-3-nano-4b` loaded at 4096: one system
+  and one user message of 4,099 to 9,838 tokens always returned 400, so the review
+  is `unavailable` and nothing runs. This holds because the Judge sends no other
+  messages: LM Studio cuts only longer conversations.
 - The request is fenced by a per-call random tag and treated as data. The
   Judge reads intent and clarity; the sandbox remains the enforcement boundary,
   and the Judge approves no host command. A probabilistic reviewer can be

@@ -411,3 +411,14 @@ async def test_a_result_that_arrives_while_polling_is_recorded(tmp_path):
     await _collect(responder, "thanks")
     task = client.started[-1][1].task
     assert "Deleted 3 files." in task and "did not finish" not in task
+
+
+async def test_a_request_too_long_for_the_context_does_not_run(monkeypatch):
+    # LM Studio refuses one system and one user message that do not fit, but it cuts
+    # longer conversations without an error, so the Judge must send only these two.
+    provider = _use(monkeypatch, FakeProvider(error=RuntimeError("400 exceeds context")))
+    v = await _judge("x" * 15000 + "never delete payroll.csv" + "x" * 15000)
+    assert v.verdict == "unavailable"
+    sent = provider.calls[0][1]
+    assert [m["role"] for m in sent] == ["system", "user"]
+    assert "never delete payroll.csv" in sent[1]["content"]
