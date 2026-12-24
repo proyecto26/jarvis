@@ -15,10 +15,9 @@ PrivacyClass = Literal["cloud-ok", "local-preferred", "local-only"]
 """Privacy constraint on a request.
 
 - ``cloud-ok``: any provider may be selected.
-- ``local-preferred``: prefer local providers; cloud allowed if no local
-  candidate meets the latency/capability budget.
-- ``local-only``: refuse to route to a cloud provider even if no local
-  candidate is available — raise ``LocalOnlyRouteFailure`` instead.
+- ``local-preferred``: same as ``cloud-ok``; the agent table decides.
+- ``local-only``: refuse to route to a cloud provider even if the agent has no
+  local model — raise ``LocalOnlyRouteFailure`` instead.
 """
 
 
@@ -40,7 +39,7 @@ class Model:
 
     Models are declared in ``triforce/llm/models.yaml`` and loaded by
     ``Registry``. Each entry describes how to invoke the model and what it can
-    do — the router scores candidates by matching capabilities to the request.
+    do. ``agents.yaml`` assigns them to agents.
     """
 
     id: str
@@ -80,19 +79,14 @@ class Adapter:
 class RouteRequest:
     """Input to ``Router.route()``.
 
-    Describes one LLM call: who is calling, what task it is, what constraints
-    must hold, and how long the caller is willing to wait.
+    Describes one LLM call: who is calling, what task it is and whether it may
+    leave the machine.
     """
 
     agent: str  # "dreamer" | "judge_filter" | "judge_collaborator" | "executor" | ...
     task_type: str = "general"  # matches adapter tags (e.g. "ethics-evaluation")
     privacy_class: PrivacyClass = "cloud-ok"
-    max_latency_ms: int = 5_000
-    requires_vision: bool = False
-    requires_tools: bool = True
-    requires_long_context: bool = False
-    max_input_tokens: int = 8_000
-    # Optional override — if set, bypasses normal routing logic
+    # Optional override — used instead of the agent's row in the table
     forced_model_id: Optional[str] = None
     # Caller-supplied context that gets stamped into the decision log
     metadata: dict = field(default_factory=dict)
@@ -113,7 +107,7 @@ class RouteDecision:
     provider_name: str = ""
     reasoning: tuple[str, ...] = field(default_factory=tuple)
     candidates_considered: tuple[str, ...] = field(default_factory=tuple)
-    fallback_depth: int = 0  # how deep into the policy's fallback_chain we went
+    fallback_depth: int = 0  # 0: the first choice, 1: the fallback
 
     @property
     def model_id(self) -> str:

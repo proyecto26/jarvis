@@ -43,10 +43,21 @@ async def escalate_to_durable_workflow(task: str, tool_context: ToolContext) -> 
     if isinstance(guidance, str) and guidance:
         system_instruction = guidance
 
+    # The durable loop only speaks Gemini.
+    model = Config.gemini_model_for("executor", Config.EXECUTOR_MODEL)
+    if model is None:
+        return {
+            "status": "unavailable",
+            "message": (
+                "Durable execution needs a cloud model and this agent is local only; "
+                "complete the task in-process instead."
+            ),
+        }
+
     result = await run_awake_workflow(
         user_message=task,
         system_instruction=system_instruction,
-        model=Config.model_for("executor", Config.EXECUTOR_MODEL),
+        model=model,
     )
 
     if result.get("status") == "completed":

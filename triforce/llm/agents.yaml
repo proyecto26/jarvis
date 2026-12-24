@@ -1,0 +1,28 @@
+# Which model each agent runs on when DANTE_ROUTER=on.
+#
+#   model     — an id from models.yaml
+#   fallback  — optional id, used when the model's provider does not answer when
+#               the agent is built. Without one the agent stays on its model, so
+#               an agent with a local model and no fallback never uses the cloud.
+#
+# All agents share one local model so LM Studio keeps a single model loaded.
+
+agents:
+  root:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.5-flash
+  executor:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.5-flash
+  judge_filter:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.5-flash
+  judge_collaborator:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.1-pro-preview
+  dreamer:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.1-pro-preview
+  consolidation:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.5-flash

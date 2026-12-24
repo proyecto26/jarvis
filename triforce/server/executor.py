@@ -6,8 +6,8 @@
     async def stream(text: str, cancel: asyncio.Event) -> AsyncIterator[str]
 
 The real path drives ``triforce.agents.executor.agent.executor_agent`` through
-an ADK ``InMemoryRunner``. If google-adk is not importable, no Gemini
-credentials are configured, or ``DANTE_FORCE_SIMULATED`` is truthy, the
+an ADK ``InMemoryRunner``. If google-adk is not importable, the
+Executor has neither Gemini credentials nor an LM Studio model, or ``DANTE_FORCE_SIMULATED`` is truthy, the
 ``DemoResponder`` takes over. The two paths are protocol-indistinguishable:
 both stream text chunks and let the connection layer emit ``agent.state``
 transitions and ``chat.delta``/``chat.complete`` frames.
@@ -59,7 +59,22 @@ def executor_available() -> bool:
         import google.adk  # noqa: F401  — presence check only
     except Exception:  # noqa: BLE001 — any import failure means unavailable
         return False
-    return _have_gemini_credentials()
+    return _have_gemini_credentials() or _executor_is_local()
+
+
+def _executor_is_local() -> bool:
+    """The Executor was built on LM Studio, which needs no Gemini key."""
+    try:
+        from triforce.config import Config
+
+        if not Config.router_enabled():
+            return False
+        from triforce.agents.executor.agent import executor_agent
+
+        return not isinstance(executor_agent.model, str)
+    except Exception as exc:  # noqa: BLE001 — degrade to the demo, never crash
+        logger.warning("Could not load the Executor: %s", exc)
+        return False
 
 
 # ---------------------------------------------------------------------------

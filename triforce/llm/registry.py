@@ -121,36 +121,6 @@ class Registry:
             if a.base_model_id == model_id and task_type in a.task_tags
         ]
 
-    def candidates(
-        self,
-        is_local_allowed: bool = True,
-        is_cloud_allowed: bool = True,
-        requires_tools: bool = False,
-        requires_vision: bool = False,
-        include_direct: bool = False,
-    ) -> list[Model]:
-        """Pre-filter models by hard constraints. Returns ordered by latency.
-
-        Models tagged ``scope:direct`` are reachable only by explicit id (e.g.
-        DurableHand, the decision layer): their provider is not wired into the
-        ADK agents yet, so the router must never pick them automatically.
-        """
-        self.load()
-        out: list[Model] = []
-        for m in self._models.values():
-            if "scope:direct" in m.tags and not include_direct:
-                continue
-            if m.is_local and not is_local_allowed:
-                continue
-            if (not m.is_local) and not is_cloud_allowed:
-                continue
-            if requires_tools and not m.supports_tools:
-                continue
-            if requires_vision and not m.supports_vision:
-                continue
-            out.append(m)
-        return sorted(out, key=lambda m: m.p95_latency_ms)
-
 
 # Module-level singleton for cheap access
 _REGISTRY: Optional[Registry] = None

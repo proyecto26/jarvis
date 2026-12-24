@@ -1,7 +1,7 @@
 """Gemini provider — wraps google-genai for the router.
 
 This is the cloud fallback. It is intentionally minimal: the router uses it
-only when the policy permits cloud and no healthy local candidate exists.
+only for agents that `agents.yaml` puts on Gemini, first or as a fallback.
 """
 
 from __future__ import annotations

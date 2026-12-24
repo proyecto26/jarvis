@@ -71,7 +71,6 @@ def log_decision(
             "agent": request.agent,
             "task_type": request.task_type,
             "privacy_class": request.privacy_class,
-            "max_latency_ms": request.max_latency_ms,
         }
         if decision is not None:
             record.update(

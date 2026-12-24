@@ -108,9 +108,10 @@ connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
 
 At connection time the server picks a responder (`triforce/server/executor.py`):
 
-- **Real path** — activates when `google-adk` is importable AND Gemini
+- **Real path** — activates when `google-adk` is importable AND either Gemini
   credentials are configured (`GOOGLE_API_KEY` or `GEMINI_API_KEY` env/.env,
-  or `GOOGLE_GENAI_USE_VERTEXAI=true`). The connection gets its own ADK
+  or `GOOGLE_GENAI_USE_VERTEXAI=true`) or `DANTE_ROUTER=on` put the Executor on
+  LM Studio (see `triforce/llm/agents.yaml`). The connection gets its own ADK
   `InMemoryRunner` session driving `triforce.agents.executor.agent
   .executor_agent`, with SSE token streaming when the ADK version supports it.
   `server.hello` carries `simulated: false`.
