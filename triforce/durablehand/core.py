@@ -221,6 +221,15 @@ def build_system_prompt(profile: Profile, notes: dict[str, str], shell: str,
     return f"{base}\n\n{trust}\n<memory>\n{body}\n</memory>"
 
 
+def durablehand_task_queue(env=None) -> str:
+    """The host-affine queue DurableHand workers poll on this machine."""
+    import os
+    import socket
+
+    env = os.environ if env is None else env
+    return env.get("DURABLEHAND_TASK_QUEUE") or f"jarvis-durablehand-{socket.gethostname().lower()}"
+
+
 def approval_proof(secret: str, call_id: str, command: str, workdir: str) -> str:
     """HMAC an approver sends with ``approve``: proves they hold the worker's
     ``DURABLEHAND_APPROVAL_SECRET`` and binds the approval to this exact command."""

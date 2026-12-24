@@ -269,6 +269,11 @@ def build_responder() -> Tuple[object, bool]:
     Tries the real Executor first (when available); ANY failure falls back
     to the DemoResponder — the server must always be able to answer.
     """
+    from triforce.server.durablehand import DurableHandResponder, chat_backend_is_durablehand
+
+    if chat_backend_is_durablehand() and not _force_simulated():
+        logger.info("UI bridge: DurableHand task path active")
+        return DurableHandResponder(), False
     if executor_available():
         try:
             responder = RealExecutorResponder()
