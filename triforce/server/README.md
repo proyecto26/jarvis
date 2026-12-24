@@ -96,7 +96,10 @@ It needs a Temporal server and a worker on the same machine started with
 
 The chat has no approval flow and does not pass through the Judge, so these
 tasks are started with `require_sandbox`: a worker that is not in sandbox mode
-refuses the task and runs nothing. The folder is mounted writable, so point it
+refuses the task and runs nothing. Every command also carries the boundary the
+task started with, and a worker with other `DURABLEHAND_SANDBOX` or
+`DURABLEHAND_SANDBOX_NETWORK` settings refuses it. Give all workers on a queue
+the same settings. The folder is mounted writable, so point it
 at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
 connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.

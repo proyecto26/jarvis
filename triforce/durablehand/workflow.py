@@ -27,7 +27,7 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError
+from temporalio.exceptions import ActivityError, is_cancelled_exception
 
 with workflow.unsafe.imports_passed_through():
     from triforce.durablehand.activities import (
@@ -42,6 +42,7 @@ with workflow.unsafe.imports_passed_through():
         dh_llm_turn,
         dh_resolve_model,
         dh_run_shell,
+        boundary_of,
         dh_sandbox_stop,
         dh_verify_approval,
     )
@@ -101,6 +102,7 @@ class DurableHandWorkflow:
         # cleared only by a later command that completed with a known result.
         self._needs_inspection = False
         self._sandbox = False
+        self._boundary = ""  # sent with every command; workers refuse a mismatch
         self._sandbox_dirty = False  # a container that may still run an old command
         self._progress: list[str] = []  # short human-readable steps, oldest dropped
         self._progress_total = 0
@@ -159,6 +161,7 @@ class DurableHandWorkflow:
             start_to_close_timeout=timedelta(seconds=30), retry_policy=_LLM_RETRY,
         )
         self._sandbox = info.sandbox_network is not None
+        self._boundary = boundary_of(info.sandbox_network)
         if inp.require_sandbox and not self._sandbox:
             return self._result(
                 "error",
@@ -311,7 +314,7 @@ class DurableHandWorkflow:
         remaining = self._remaining_s(meter, inp.budget)
         req = ShellRequest(command, inp.workdir,
                            clamp_timeout(args.get("timeout_s"), profile, remaining),  # type: ignore[arg-type]
-                           str(args.get("purpose", "")), inp.task)
+                           str(args.get("purpose", "")), inp.task, self._boundary)
 
         if self._sandbox_dirty and not await self._reset_sandbox():
             return ("not run: the sandbox container from a command with an unknown "
@@ -379,6 +382,8 @@ class DurableHandWorkflow:
                 retry_policy=_ONCE,  # side effects: never re-run automatically
             )
         except ActivityError as exc:
+            if is_cancelled_exception(exc):
+                raise  # the task was cancelled: end it, do not report to the model
             self._needs_inspection = True
             reset = ""
             if self._sandbox:
@@ -413,7 +418,9 @@ class DurableHandWorkflow:
                 dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=120),
                 retry_policy=RetryPolicy(maximum_attempts=2),
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if is_cancelled_exception(exc):
+                raise
             return False
         self._sandbox_dirty = False
         return True

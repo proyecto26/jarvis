@@ -1,5 +1,6 @@
 """DurableHand core + workflow (mocked activities, Temporal time-skipping env)."""
 
+import asyncio
 import os
 import uuid
 
@@ -139,6 +140,7 @@ from triforce.durablehand.workflow import DurableHandInput, DurableHandWorkflow 
 
 SCRIPT: list = []
 RAN: list = []
+BOUNDARIES: list = []  # boundary named by each assess/run request
 
 
 @activity.defn(name="dh_resolve_model")
@@ -150,11 +152,16 @@ async def fake_resolve(model_id: str) -> ModelInfo:
 
 
 STOPPED: list = []
+HANGING: list = []  # set once a fake activity is blocked
+STOP_HANGS: list = []  # non-empty: removal blocks
 STOP_FAILS: list = []  # non-empty: removal cannot be confirmed
 
 
 @activity.defn(name="dh_sandbox_stop")
 async def fake_stop(_: str = "") -> None:
+    if STOP_HANGS:
+        HANGING.append(1)
+        await asyncio.sleep(60)
     STOPPED.append(1)
     if STOP_FAILS:
         from temporalio.exceptions import ApplicationError
@@ -169,6 +176,7 @@ async def fake_llm(req: LLMTurnRequest) -> LLMTurnResult:
 
 @activity.defn(name="dh_assess_shell")
 async def fake_assess(req: ShellRequest) -> GateDecision:
+    BOUNDARIES.append(req.boundary)
     if "rm" in req.command:
         return GateDecision("deny", "destructive", True)
     if "deploy" in req.command:
@@ -185,6 +193,10 @@ async def fake_verify(req: ApprovalCheck) -> bool:
 
 @activity.defn(name="dh_run_shell")
 async def fake_shell(req: ShellRequest) -> ShellResult:
+    BOUNDARIES.append(req.boundary)
+    if "hang" in req.command:
+        HANGING.append(1)
+        await asyncio.sleep(60)
     if "crash" in req.command:
         raise RuntimeError("worker lost")
     RAN.append(req.command)
@@ -445,7 +457,7 @@ async def test_real_shell_activity_fails_closed_on_missing_workdir():
 
     from triforce.durablehand.activities import dh_assess_shell, dh_run_shell
 
-    req = ShellRequest("git status", "Z:/definitely/not/here", 5)
+    req = ShellRequest("git status", "Z:/definitely/not/here", 5, boundary="host")
     gate = await ActivityEnvironment().run(dh_assess_shell, req)
     assert gate.verdict == "deny"
     res = await ActivityEnvironment().run(dh_run_shell, req)
@@ -458,11 +470,11 @@ async def test_real_shell_activity_runs_and_times_out(tmp_path, monkeypatch):
 
     from triforce.durablehand.activities import dh_run_shell
 
-    ok = await ActivityEnvironment().run(dh_run_shell, ShellRequest("echo hola", str(tmp_path), 30))
+    ok = await ActivityEnvironment().run(dh_run_shell, ShellRequest("echo hola", str(tmp_path), 30, boundary="host"))
     assert ok.exit_code == 0 and "hola" in ok.output
     slow = await ActivityEnvironment().run(
         dh_run_shell, ShellRequest("Start-Sleep 30" if __import__("platform").system() == "Windows"
-                                   else "sleep 30", str(tmp_path), 2))
+                                   else "sleep 30", str(tmp_path), 2, boundary="host"))
     assert slow.timed_out and slow.exit_code == -1
 
 
@@ -481,7 +493,7 @@ async def test_workdir_must_be_under_a_configured_root(tmp_path, monkeypatch):
     allowed = tmp_path / "ok"
     allowed.mkdir()
     monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(allowed))
-    req = ShellRequest("echo hola", str(tmp_path), 10)  # parent of the root: outside
+    req = ShellRequest("echo hola", str(tmp_path), 10, boundary="host")  # parent of the root: outside
     assert (await ActivityEnvironment().run(dh_assess_shell, req)).verdict == "deny"
     assert (await ActivityEnvironment().run(dh_run_shell, req)).exit_code == -2
 
@@ -597,9 +609,9 @@ class TestSandbox:
         monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
         with pytest.raises(ValueError):
             a.sandbox_start_argv(str(bad), "n1")
-        d = await ActivityEnvironment().run(a.dh_assess_shell, a.ShellRequest("ls", str(bad), 5))
+        d = await ActivityEnvironment().run(a.dh_assess_shell, a.ShellRequest("ls", str(bad), 5, boundary="docker:none"))
         assert d.verdict == "deny"
-        r = await ActivityEnvironment().run(a.dh_run_shell, a.ShellRequest("ls", str(bad), 5))
+        r = await ActivityEnvironment().run(a.dh_run_shell, a.ShellRequest("ls", str(bad), 5, boundary="docker:none"))
         assert r.exit_code == -2
 
     def test_prompt_describes_the_container(self):
@@ -616,19 +628,19 @@ class TestSandbox:
         monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
         monkeypatch.setattr(a, "sandbox_user", lambda: "0:0")  # a root worker is refused
         d = await ActivityEnvironment().run(
-            a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path), 5))
+            a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path), 5, boundary="docker:none"))
         assert d.verdict == "deny" and "root" in d.reason
         monkeypatch.setattr(a, "sandbox_user", lambda: "1234:1234")
         d = await ActivityEnvironment().run(
-            a.dh_assess_shell, a.ShellRequest("rm -rf / | cat", str(tmp_path), 5))
+            a.dh_assess_shell, a.ShellRequest("rm -rf / | cat", str(tmp_path), 5, boundary="docker:none"))
         assert d.verdict == "allow" and not d.read_only
         (tmp_path / "a.txt").write_text("x", encoding="utf-8")
         d = await ActivityEnvironment().run(
-            a.dh_assess_shell, a.ShellRequest("cat a.txt", str(tmp_path), 5))
+            a.dh_assess_shell, a.ShellRequest("cat a.txt", str(tmp_path), 5, boundary="docker:none"))
         assert d.verdict == "allow" and d.read_only
         # the workdir root rule still applies
         d = await ActivityEnvironment().run(
-            a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path.parent), 5))
+            a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path.parent), 5, boundary="docker:none"))
         assert d.verdict == "deny"
 
     @pytest.mark.skipif(not _docker_ok(), reason="docker or the bash:3.2 image is missing")
@@ -646,7 +658,7 @@ class TestSandbox:
             os.chown(tmp_path, 65534, 65534)
         (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
         run = lambda c, t=60: ActivityEnvironment().run(  # noqa: E731
-            a.dh_run_shell, a.ShellRequest(c, str(tmp_path), t))
+            a.dh_run_shell, a.ShellRequest(c, str(tmp_path), t, boundary="docker:none"))
 
         r = await run("cat a.txt | wc -l && echo made > b.txt && pwd")
         assert r.exit_code == 0 and "/workspace" in r.output
@@ -669,6 +681,17 @@ class TestSandbox:
             assert r.timed_out and r.exit_code == -1 and "reset" in r.output
             r = await run("cat /tmp/state 2>&1; echo alive")       # fresh container
             assert "kept" not in r.output and "alive" in r.output
+            # a running container with another network is replaced, not reused
+            name = a.sandbox_name(*(getattr(ActivityEnvironment().info, k)
+                                    for k in ("workflow_id", "workflow_run_id")))
+            await a._docker("rm", "-f", name)
+            code, _ = await a._docker("run", "-d", "--rm", "--name", name, "--network",
+                                      "bridge", "bash:3.2", "sleep", "60")
+            assert code == 0
+            r = await run("echo alive")
+            assert r.exit_code == 0 and "alive" in r.output
+            _, net = await a._docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", name)
+            assert net == "none"
         finally:
             await ActivityEnvironment().run(a.dh_sandbox_stop, "")
         import subprocess
@@ -722,3 +745,87 @@ async def test_require_sandbox_runs_on_a_sandboxed_worker(env):
     RAN.clear()
     res = await run_wf(env, DurableHandInput(task="t", model_id="boxed", require_sandbox=True))
     assert res.status == "done" and RAN == ["ls"]
+
+
+# ---------------------------------------------------------------------------
+# Every command is bound to the boundary its task started with
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("expected,sandbox,network", [
+    ("docker:none", "", ""),            # sandboxed task, worker without the sandbox
+    ("host", "docker", ""),             # host task, sandboxed worker
+    ("docker:none", "docker", "bridge"),  # the worker would add a network
+    ("", "", ""),                       # request that names no boundary
+    ("", "docker", ""),
+])
+async def test_shell_refuses_a_worker_with_another_boundary(
+        monkeypatch, tmp_path, expected, sandbox, network):
+    from temporalio.testing import ActivityEnvironment
+
+    from triforce.durablehand import activities as a
+
+    monkeypatch.setenv("DURABLEHAND_WORKDIRS", str(tmp_path))
+    monkeypatch.setenv("DURABLEHAND_SANDBOX", sandbox)
+    monkeypatch.setenv("DURABLEHAND_SANDBOX_NETWORK", network)
+
+    async def no_process(*args, **kwargs):
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(a.asyncio, "create_subprocess_exec", no_process)
+    req = ShellRequest("echo hola", str(tmp_path), 5, boundary=expected)
+    gate = await ActivityEnvironment().run(a.dh_assess_shell, req)
+    assert gate.verdict == "deny" and "boundary" in gate.reason and not gate.read_only
+    res = await ActivityEnvironment().run(a.dh_run_shell, req)
+    assert res.exit_code == -2 and "not run" in res.output and "boundary" in res.output
+
+
+@pytest.mark.parametrize("model_id,expected", [("boxed", "docker:none"), ("m", "host")])
+async def test_workflow_sends_the_boundary_with_every_command(env, model_id, expected):
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("c1", "shell", command="ls"),
+                           call("c2", "shell", command="write x")], {}, "lmstudio"),
+        LLMTurnResult("ok", [], {}, "lmstudio"),
+    ]
+    BOUNDARIES.clear()
+    res = await run_wf(env, DurableHandInput(task="t", model_id=model_id))
+    assert res.status == "done"
+    assert BOUNDARIES == [expected] * 4  # assessed and run, twice
+
+
+@pytest.mark.parametrize("command,stuck_removal", [("hang", False), ("ls", True)])
+async def test_cancel_during_a_command_ends_the_task(env, monkeypatch, command, stuck_removal):
+    """Cancelling must not look like a command with an unknown outcome: the model
+    would get another turn and keep working after the user stopped it."""
+    from temporalio.client import WorkflowFailureError
+    from temporalio.exceptions import CancelledError
+
+    SCRIPT[:] = [
+        LLMTurnResult("", [call("c0", "shell", command="crash")], {}, "lmstudio"),
+    ] if stuck_removal else []
+    SCRIPT.extend([
+        LLMTurnResult("", [call("c1", "shell", command=command)], {}, "lmstudio"),
+        LLMTurnResult("kept going", [], {}, "lmstudio"),
+    ])
+    turns_left = 2 if stuck_removal else 1
+    HANGING.clear()
+    STOPPED.clear()
+    STOP_HANGS[:] = [1] if stuck_removal else []
+    q = f"dh-{uuid.uuid4()}"
+    try:
+        async with _worker(env, q):
+            handle = await env.client.start_workflow(
+                DurableHandWorkflow.run, DurableHandInput(task="t", model_id="boxed"),
+                id=f"wf-{uuid.uuid4()}", task_queue=q)
+            for _ in range(400):
+                if HANGING:
+                    break
+                await asyncio.sleep(0.05)
+            assert HANGING
+            STOP_HANGS.clear()
+            await handle.cancel()
+            with pytest.raises(WorkflowFailureError) as err:
+                await asyncio.wait_for(handle.result(), 20)
+    finally:
+        STOP_HANGS.clear()
+    assert isinstance(err.value.cause, CancelledError)
+    assert len(SCRIPT) == turns_left  # the model got no further turn
+    assert STOPPED  # and the container was still removed

@@ -245,3 +245,24 @@ Player 2's review of `33e3051` added two corrections: the host allowlist
 refuses a wildcard in a dot-name (`ls .*` lists the parent folder on bash
 before 5.2), and the sandbox user's gid may not be 0 either (a file could be
 left setgid to the root group).
+
+## 15. Boundary bound to every command (Player 2 review of `bbe8e3c`)
+
+The task read its boundary once, but each shell activity read
+`DURABLEHAND_SANDBOX` from whichever worker received it. With two workers on
+one queue, one sandboxed and one not, commands allowed by the first ran on the
+host through the second. Temporal's eager dispatch usually keeps a task on one
+worker, which hides the problem.
+
+- `ShellRequest.boundary` is `host` or `docker:<network>`, taken from the model
+  info recorded at the start of the task. Assessing and running both refuse
+  when it differs from the worker's own, in either direction. An empty value
+  (a request from an older version) is refused too.
+- A running container is reused only if its network matches; otherwise it is
+  replaced.
+- Image, container user and resource limits are not part of the boundary.
+
+Upgrade and rollback: a worker on older code ignores the field and is not
+protected. Stop new submissions, cancel or finish running tasks, stop every
+worker on the queue and remove `durablehand-*` containers. Then start all
+workers on one version with the same settings.
