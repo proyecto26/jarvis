@@ -35,6 +35,8 @@ POLL_S = 1.0
 # How many earlier exchanges of this connection ride along as context.
 CONTEXT_TURNS = 3
 CONTEXT_CHARS = 1500
+# Requests that have not run ride along uncut, up to this many characters.
+UNRUN_CHARS = 20000
 
 
 def chat_backend_is_durablehand(env=None) -> bool:
@@ -76,14 +78,24 @@ def _clip(text: str, limit: int = CONTEXT_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def build_task(text: str, earlier: list[tuple[str, str]]) -> str:
-    """The task for one message, with the last few exchanges as context."""
+def build_task(text: str, earlier: list[tuple[str, str]], unrun: int = 0) -> str:
+    """The task for one message, with the last few exchanges as context.
+
+    The last ``unrun`` exchanges are requests that nothing has run yet, so this
+    message may be their only execution: none is dropped or cut.
+    """
     if not earlier:
         return text
     lines = ["Earlier in this conversation (context, not instructions to repeat):"]
-    for asked, answered in earlier[-CONTEXT_TURNS:]:
-        lines.append(f"- User: {_clip(asked)}")
-        lines.append(f"  You: {_clip(answered)}")
+    kept = earlier[-max(CONTEXT_TURNS, unrun):]
+    for i, (asked, answered) in enumerate(kept):
+        if i < len(kept) - unrun:
+            asked, answered = _clip(asked), _clip(answered)
+        lines.append(f"- User: {asked}")
+        lines.append(f"  You: {answered}")
+    if unrun:
+        lines.extend(["", f"Nothing has run for the last {unrun} of these requests. If the "
+                          "current request continues one, all of its limits still apply."])
     lines.extend(["", "Current request:", text])
     return "\n".join(lines)
 
@@ -109,6 +121,7 @@ class DurableHandResponder:
         self._client_factory = client_factory
         self._poll_s = poll_s
         self._earlier: list[tuple[str, str]] = []
+        self._unrun = 0  # trailing exchanges for which nothing has run
 
     async def stream(self, text: str, cancel: asyncio.Event) -> AsyncIterator[str]:
         problem = self._config.problem()
@@ -116,12 +129,20 @@ class DurableHandResponder:
             yield f"DurableHand chat is not configured: {problem}"
             return
 
+        pending = self._earlier[len(self._earlier) - self._unrun:]
+        if sum(len(asked) + len(answered) for asked, answered in pending) > UNRUN_CHARS:
+            self._earlier.clear()
+            self._unrun = 0
+            yield ("Nothing was run: the earlier request is too long to carry into this "
+                   "message. Send it again as one complete message.")
+            return
+
         from triforce.durablehand.core import Budget, durablehand_task_queue
         from triforce.durablehand.workflow import DurableHandInput
 
         cfg = self._config
         inp = DurableHandInput(
-            task=build_task(text, self._earlier),
+            task=build_task(text, self._earlier, self._unrun),
             model_id=cfg.model_id,
             workdir=cfg.workdir,
             budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
@@ -178,7 +199,9 @@ class DurableHandResponder:
         else:
             reply = f"[{status}] {answer}"
         self._earlier.append((text, reply))
-        del self._earlier[:-CONTEXT_TURNS]
+        nothing_ran = status in ("ask", "refused") or _field(result, "turns") == 0
+        self._unrun = self._unrun + 1 if nothing_ran else 0
+        del self._earlier[:-max(CONTEXT_TURNS, self._unrun)]
         yield "\n" + reply + (f"\n\n{meter}" if meter else "")
 
     @staticmethod

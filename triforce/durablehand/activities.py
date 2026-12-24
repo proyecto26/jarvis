@@ -301,7 +301,7 @@ async def dh_judge_request(task: str) -> JudgeVerdict:
                             "LM Studio model id")
     if not model.is_local or model.provider != "lmstudio":
         return JudgeVerdict("unavailable", f"DANTE_JUDGE_MODEL {model_id!r} is not a local "
-                            "LM Studio model, and the Judge never sends a request elsewhere. "
+                            "LM Studio model, and the Judge uses no other kind. "
                             f"Set it on the worker to one such as {DEFAULT_JUDGE_MODEL}")
     fix = (f"Start the LM Studio server, check that {model.base_id} is installed (`lms ls`) "
            "and that the worker's LMSTUDIO_BASE_URL points to it. A very long request may "

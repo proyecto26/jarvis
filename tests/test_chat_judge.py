@@ -294,3 +294,43 @@ async def test_a_refusal_reads_as_a_reply(tmp_path):
     responder, _ = _chat(tmp_path, result)
     text = "".join(await _collect(responder, "x"))
     assert text.endswith("\nI won't start this task: It would steal passwords.")
+
+
+LIMIT = "Never delete or change payroll.csv."
+LONG = "Delete the old files. " + "Keep the layout tidy. " * 90 + LIMIT
+
+
+def _result(status, answer="?", turns=0):
+    return {"status": status, "answer": answer, "meter_line": "", "turns": turns}
+
+
+@pytest.mark.parametrize("status", ["ask", "refused", "error"])
+async def test_a_long_request_that_did_not_run_is_carried_whole(tmp_path, status):
+    responder, client = _chat(tmp_path, _result(status, "Which folder?"))
+    assert len(LONG) > 1500
+    await _collect(responder, LONG)
+    # More unrun turns than the usual context window still keep the original.
+    for reply in ("the old one", "2024", "the whole folder", "yes"):
+        await _collect(responder, reply)
+    task = client.started[-1][1].task
+    assert f"- User: {LONG}\n" in task and "limits still apply" in task
+
+
+async def test_context_is_clipped_again_once_a_task_runs(tmp_path):
+    responder, client = _chat(tmp_path, _result("ask", "Which folder?"))
+    await _collect(responder, LONG)
+    client.handle._result = _result("done", "ok", turns=2)
+    await _collect(responder, "the 2024 folder")
+    assert LIMIT in client.started[-1][1].task
+    await _collect(responder, "thanks")
+    task = client.started[-1][1].task
+    assert LIMIT not in task and "limits still apply" not in task
+
+
+async def test_an_oversized_pending_request_is_not_cut(tmp_path):
+    responder, client = _chat(tmp_path, _result("ask", "Which folder?"))
+    await _collect(responder, "x" * 30000 + LIMIT)
+    text = "".join(await _collect(responder, "the 2024 folder"))
+    assert "one complete message" in text and len(client.started) == 1
+    await _collect(responder, "list the files")
+    assert client.started[-1][1].task == "list the files"

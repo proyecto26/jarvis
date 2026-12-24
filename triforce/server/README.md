@@ -103,7 +103,8 @@ the request once (with the context the task carries) and answers:
 - `allow` — the task runs. Ordinary work in the folder, including editing and
   deleting files there on request, is allowed.
 - `ask` — nothing runs; the reply is one question. Answer it in your next
-  message: the last three exchanges ride along, so the original request does.
+  message: requests that have not run ride along in full, with their limits.
+  If they exceed 20,000 characters, you are asked to send one complete message.
 - `refuse` — nothing runs; the reply says why (only for clear harm).
 
 If the review cannot be done (model or server unavailable, timeout after 120 s,
@@ -112,7 +113,9 @@ it. The verdict shows in the progress lines. The Judge checks intent and clarity
 only: it is a model and can be wrong, the Docker sandbox is what enforces limits.
 
 The model is set on the **worker**: `DANTE_JUDGE_MODEL`, a registry id of a
-local LM Studio model (default `lms-gpt-oss-20b`, about 12 GB). If it differs
+local LM Studio model (default `lms-gpt-oss-20b`, about 12 GB). "Local" is the
+registry's flag: the request goes to whatever `LMSTUDIO_BASE_URL` names, so
+keep that on a machine you trust. If it differs
 from `DANTE_CHAT_MODEL`, LM Studio holds both, and they share GPU memory: a
 pair that does not fit is offloaded to system RAM, swapped or fails to load.
 Use the same id for both, or a small Judge model, on a tight GPU. Restart
@@ -126,7 +129,8 @@ task started with, and a worker with other `DURABLEHAND_SANDBOX` or
 the same settings. The folder is mounted writable, so point it
 at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
-connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
+connection ride along as context, cut to 1,500 characters each once their task
+has run. `DANTE_FORCE_SIMULATED=1` still wins.
 
 ## Real Executor vs simulated
 
