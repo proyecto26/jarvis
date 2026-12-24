@@ -36,7 +36,8 @@ POLL_S = 1.0
 CONTEXT_TURNS = 3
 CONTEXT_CHARS = 1500
 # Requests that have not run ride along uncut, up to this many characters.
-UNRUN_CHARS = 20000
+OPEN_CHARS = 20000
+STOPPED = "[stopped] This did not finish. Part of it may have run; check before repeating it."
 
 
 def chat_backend_is_durablehand(env=None) -> bool:
@@ -78,23 +79,23 @@ def _clip(text: str, limit: int = CONTEXT_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def build_task(text: str, earlier: list[tuple[str, str]], unrun: int = 0) -> str:
+def build_task(text: str, earlier: list[tuple[str, str]], still_open: int = 0) -> str:
     """The task for one message, with the last few exchanges as context.
 
-    The last ``unrun`` exchanges are requests that nothing has run yet, so this
-    message may be their only execution: none is dropped or cut.
+    The last ``still_open`` exchanges are requests that did not finish, which this
+    message may continue: none is dropped or cut, so their limits survive.
     """
     if not earlier:
         return text
     lines = ["Earlier in this conversation (context, not instructions to repeat):"]
-    kept = earlier[-max(CONTEXT_TURNS, unrun):]
+    kept = earlier[-max(CONTEXT_TURNS, still_open):]
     for i, (asked, answered) in enumerate(kept):
-        if i < len(kept) - unrun:
+        if i < len(kept) - still_open:
             asked, answered = _clip(asked), _clip(answered)
         lines.append(f"- User: {asked}")
         lines.append(f"  You: {answered}")
-    if unrun:
-        lines.extend(["", f"Nothing has run for the last {unrun} of these requests. If the "
+    if still_open:
+        lines.extend(["", f"The last {still_open} of these requests did not finish. If the "
                           "current request continues one, all of its limits still apply."])
     lines.extend(["", "Current request:", text])
     return "\n".join(lines)
@@ -121,7 +122,7 @@ class DurableHandResponder:
         self._client_factory = client_factory
         self._poll_s = poll_s
         self._earlier: list[tuple[str, str]] = []
-        self._unrun = 0  # trailing exchanges for which nothing has run
+        self._open = 0  # trailing exchanges whose task did not finish
 
     async def stream(self, text: str, cancel: asyncio.Event) -> AsyncIterator[str]:
         problem = self._config.problem()
@@ -129,10 +130,10 @@ class DurableHandResponder:
             yield f"DurableHand chat is not configured: {problem}"
             return
 
-        pending = self._earlier[len(self._earlier) - self._unrun:]
-        if sum(len(asked) + len(answered) for asked, answered in pending) > UNRUN_CHARS:
+        pending = self._earlier[len(self._earlier) - self._open:]
+        if sum(len(asked) + len(answered) for asked, answered in pending) > OPEN_CHARS:
             self._earlier.clear()
-            self._unrun = 0
+            self._open = 0
             yield ("Nothing was run: the earlier request is too long to carry into this "
                    "message. Send it again as one complete message.")
             return
@@ -142,13 +143,16 @@ class DurableHandResponder:
 
         cfg = self._config
         inp = DurableHandInput(
-            task=build_task(text, self._earlier, self._unrun),
+            task=build_task(text, self._earlier, self._open),
             model_id=cfg.model_id,
             workdir=cfg.workdir,
             budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
             require_sandbox=True,
             judge=cfg.judge,
         )
+        # Recorded before it starts: a cancel or an error can end this at any await.
+        self._earlier.append((text, STOPPED))
+        self._open += 1
         client = await self._client_factory()
         task_id = f"chat-{uuid.uuid4()}"
         start = asyncio.ensure_future(client.start_workflow(
@@ -180,6 +184,8 @@ class DurableHandResponder:
                 yield "".join(f"› {line}\n" for line in lines)
             result = result_task.result()
             finished = True
+            # Before anything else can interrupt: the task's outcome is known.
+            reply = self._settle(text, result)
         finally:
             if not finished:
                 result_task.cancel()
@@ -188,21 +194,24 @@ class DurableHandResponder:
         lines, seen = await self._new_steps(handle, seen)
         if lines:
             yield "".join(f"› {line}\n" for line in lines)
+        meter = str(_field(result, "meter_line") or "").strip()
+        yield "\n" + reply + (f"\n\n{meter}" if meter else "")
 
+    def _settle(self, text: str, result: Any) -> str:
+        """Replace the open record of ``text`` with its outcome; returns the reply."""
         status = _field(result, "status") or "error"
         answer = str(_field(result, "answer") or "").strip()
-        meter = str(_field(result, "meter_line") or "").strip()
         if status in ("done", "ask"):
             reply = answer
         elif status == "refused":
             reply = f"I won't start this task: {answer}"
         else:
             reply = f"[{status}] {answer}"
-        self._earlier.append((text, reply))
-        nothing_ran = status in ("ask", "refused") or _field(result, "turns") == 0
-        self._unrun = self._unrun + 1 if nothing_ran else 0
-        del self._earlier[:-max(CONTEXT_TURNS, self._unrun)]
-        yield "\n" + reply + (f"\n\n{meter}" if meter else "")
+        self._earlier[-1] = (text, reply)
+        if status == "done":
+            self._open = 0
+        del self._earlier[:-max(CONTEXT_TURNS, self._open)]
+        return reply
 
     @staticmethod
     async def _new_steps(handle: Any, seen: int) -> tuple[list[str], int]:

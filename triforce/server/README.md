@@ -103,7 +103,8 @@ the request once (with the context the task carries) and answers:
 - `allow` — the task runs. Ordinary work in the folder, including editing and
   deleting files there on request, is allowed.
 - `ask` — nothing runs; the reply is one question. Answer it in your next
-  message: requests that have not run ride along in full, with their limits.
+  message: requests whose task did not finish ride along in full, with their
+  limits.
   If they exceed 20,000 characters, you are asked to send one complete message.
 - `refuse` — nothing runs; the reply says why (only for clear harm).
 

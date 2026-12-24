@@ -287,9 +287,10 @@ by its id, because the server may have accepted it.
   Judge reads intent and clarity; the sandbox remains the enforcement boundary,
   and the Judge approves no host command. A probabilistic reviewer can be
   talked round: nothing may rely on it for safety.
-- A request that nothing has run (ask, refused, Judge unavailable) is carried
+- A request whose task did not finish (asked, refused, stopped, failed or over
+  budget) is recorded before it starts and carried
   uncut into the next task, so its limits are not lost, up to 20,000
-  characters; past that the user restates it. Once a task runs, context is
+  characters; past that the user restates it. Once a task finishes, context is
   clipped again.
 - Not covered: the gate's `pending_approval` (7.2) and per-action review.
 - Rollout: a worker on older code ignores the field and runs the task without

@@ -334,3 +334,60 @@ async def test_an_oversized_pending_request_is_not_cut(tmp_path):
     assert "one complete message" in text and len(client.started) == 1
     await _collect(responder, "list the files")
     assert client.started[-1][1].task == "list the files"
+
+
+@pytest.mark.parametrize("ending", ["cancel", "failure", "start"])
+async def test_a_stopped_follow_up_keeps_its_limits(tmp_path, ending):
+    responder, client = _chat(tmp_path, _result("ask", "Which folder?"))
+    await _collect(responder, LONG)
+    handle, start = client.handle, client.start_workflow
+    result = handle.result
+
+    async def broken(*args, **kwargs):
+        if ending == "cancel":
+            await asyncio.Event().wait()
+        raise ConnectionError("lost")
+
+    if ending == "start":
+        client.start_workflow = broken
+    else:
+        handle.result = broken
+    reader = asyncio.ensure_future(_collect(responder, "ONLY LIST them"))
+    if ending == "cancel":
+        await asyncio.sleep(0.05)
+        reader.cancel()
+    with pytest.raises(asyncio.CancelledError if ending == "cancel" else ConnectionError):
+        await reader
+    handle.result, client.start_workflow = result, start
+    await _collect(responder, "go on")
+    task = client.started[-1][1].task
+    assert LIMIT in task and "- User: ONLY LIST them\n  You: [stopped]" in task
+    assert "The last 2 of these requests did not finish" in task
+
+
+async def test_a_finished_task_is_recorded_before_its_last_lines(tmp_path):
+    responder, client = _chat(tmp_path, _result("ask", "Which folder?"))
+    await _collect(responder, LONG)
+    client.handle._result = _result("done", "Deleted 3 files.", turns=2)
+    client.handle._snapshots = [{"total": 0, "lines": []}]
+    steps = [([], 0), (["last"], 1)]
+
+    async def new_steps(handle, seen):
+        return steps.pop(0)
+
+    responder._new_steps = new_steps
+    stream = responder.stream("the 2024 folder", asyncio.Event())
+    while "last" not in await anext(stream):
+        pass
+    await stream.aclose()  # the connection closes before the answer is sent
+    del responder._new_steps
+    await _collect(responder, "thanks")
+    task = client.started[-1][1].task
+    assert "Deleted 3 files." in task and "did not finish" not in task
+
+
+async def test_a_task_cut_by_its_budget_keeps_its_limits(tmp_path):
+    responder, client = _chat(tmp_path, _result("budget", "turn budget reached", turns=30))
+    await _collect(responder, LONG)
+    await _collect(responder, "continue")
+    assert LIMIT in client.started[-1][1].task
