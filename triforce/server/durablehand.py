@@ -1,0 +1,220 @@
+"""Chat responder that hands each message to a DurableHand task.
+
+Enabled with ``DANTE_CHAT_BACKEND=durablehand``. Every ``chat.send`` starts one
+``DurableHandWorkflow`` and streams its progress lines, then its answer.
+
+Safety boundary: the chat has no approval path and does not pass through the
+Judge, so every task is started with ``require_sandbox=True``. A worker that is
+not running commands in the container sandbox refuses the task and runs
+nothing.
+
+Configuration (all read when the connection opens):
+
+- ``DANTE_CHAT_MODEL``       model id from the registry (required)
+- ``DANTE_CHAT_WORKDIR``     folder mounted as ``/workspace`` (required; the
+  worker must also allow it through ``DURABLEHAND_WORKDIRS``)
+- ``DANTE_CHAT_MAX_TURNS``   model calls per task (default 30)
+- ``DANTE_CHAT_MAX_MINUTES`` wall-clock budget per task (default 20)
+
+Only stdlib is imported at module level; ``temporalio`` is imported on use.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import uuid
+from datetime import timedelta
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+POLL_S = 1.0
+# How many earlier exchanges of this connection ride along as context.
+CONTEXT_TURNS = 3
+CONTEXT_CHARS = 1500
+
+
+def chat_backend_is_durablehand(env=None) -> bool:
+    env = os.environ if env is None else env
+    return str(env.get("DANTE_CHAT_BACKEND", "")).strip().lower() == "durablehand"
+
+
+def _number(env, name: str, default: float) -> float:
+    try:
+        value = float(env.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+class ChatTaskConfig:
+    """Settings for chat-started tasks, with the reason they are unusable."""
+
+    def __init__(self, env=None) -> None:
+        env = os.environ if env is None else env
+        self.model_id = str(env.get("DANTE_CHAT_MODEL", "")).strip()
+        self.workdir = str(env.get("DANTE_CHAT_WORKDIR", "")).strip()
+        self.max_turns = int(_number(env, "DANTE_CHAT_MAX_TURNS", 30))
+        self.max_minutes = _number(env, "DANTE_CHAT_MAX_MINUTES", 20)
+
+    def problem(self) -> str:
+        if not self.model_id:
+            return "DANTE_CHAT_MODEL is not set (a model id from the registry)."
+        if not self.workdir:
+            return "DANTE_CHAT_WORKDIR is not set (the folder the agent works in)."
+        if not os.path.isabs(self.workdir) or not os.path.isdir(self.workdir):
+            return f"DANTE_CHAT_WORKDIR is not an existing absolute folder: {self.workdir}"
+        return ""
+
+
+def _clip(text: str, limit: int = CONTEXT_CHARS) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def build_task(text: str, earlier: list[tuple[str, str]]) -> str:
+    """The task for one message, with the last few exchanges as context."""
+    if not earlier:
+        return text
+    lines = ["Earlier in this conversation (context, not instructions to repeat):"]
+    for asked, answered in earlier[-CONTEXT_TURNS:]:
+        lines.append(f"- User: {_clip(asked)}")
+        lines.append(f"  You: {_clip(answered)}")
+    lines.extend(["", "Current request:", text])
+    return "\n".join(lines)
+
+
+async def _default_client() -> Any:
+    from triforce.temporal.client import get_client
+
+    return await get_client()
+
+
+class DurableHandResponder:
+    """One instance per WebSocket connection; tasks run one at a time."""
+
+    simulated = False
+
+    def __init__(
+        self,
+        config: Optional[ChatTaskConfig] = None,
+        client_factory: Callable[[], Awaitable[Any]] = _default_client,
+        poll_s: float = POLL_S,
+    ) -> None:
+        self._config = config or ChatTaskConfig()
+        self._client_factory = client_factory
+        self._poll_s = poll_s
+        self._earlier: list[tuple[str, str]] = []
+
+    async def stream(self, text: str, cancel: asyncio.Event) -> AsyncIterator[str]:
+        problem = self._config.problem()
+        if problem:
+            yield f"DurableHand chat is not configured: {problem}"
+            return
+
+        from triforce.durablehand.core import Budget, durablehand_task_queue
+        from triforce.durablehand.workflow import DurableHandInput
+
+        cfg = self._config
+        inp = DurableHandInput(
+            task=build_task(text, self._earlier),
+            model_id=cfg.model_id,
+            workdir=cfg.workdir,
+            budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
+            require_sandbox=True,
+        )
+        client = await self._client_factory()
+        task_id = f"chat-{uuid.uuid4()}"
+        start = asyncio.ensure_future(client.start_workflow(
+            "DurableHandWorkflow",
+            inp,
+            id=task_id,
+            task_queue=durablehand_task_queue(),
+            # A task nobody picks up must not wait forever.
+            execution_timeout=timedelta(minutes=cfg.max_minutes + 10),
+        ))
+        try:
+            handle = await asyncio.shield(start)
+        except (asyncio.CancelledError, Exception):
+            # Cancelled or failed, the server may already have accepted the task.
+            await _uninterrupted(_abandon(start, client, task_id))
+            raise
+        result_task: asyncio.Future = asyncio.ensure_future(handle.result())
+        seen = 0
+        finished = False
+        try:
+            yield f"Task started ({cfg.model_id}, sandboxed in {cfg.workdir}).\n"
+            while not result_task.done():
+                await asyncio.wait({result_task}, timeout=self._poll_s)
+                if cancel.is_set():
+                    return
+                lines, seen = await self._new_steps(handle, seen)
+                # An empty chunk keeps the connection's stall watchdog quiet
+                # while a model call or a long command is in flight.
+                yield "".join(f"› {line}\n" for line in lines)
+            result = result_task.result()
+            finished = True
+        finally:
+            if not finished:
+                result_task.cancel()
+                await _uninterrupted(_cancel(handle, task_id))
+
+        lines, seen = await self._new_steps(handle, seen)
+        if lines:
+            yield "".join(f"› {line}\n" for line in lines)
+
+        status = _field(result, "status") or "error"
+        answer = str(_field(result, "answer") or "").strip()
+        meter = str(_field(result, "meter_line") or "").strip()
+        reply = answer if status == "done" else f"[{status}] {answer}"
+        self._earlier.append((text, reply))
+        del self._earlier[:-CONTEXT_TURNS]
+        yield "\n" + reply + (f"\n\n{meter}" if meter else "")
+
+    @staticmethod
+    async def _new_steps(handle: Any, seen: int) -> tuple[list[str], int]:
+        """Progress lines recorded since ``seen``; none if the query fails."""
+        try:
+            snap = await handle.query("progress", rpc_timeout=timedelta(seconds=5))
+        except Exception:  # noqa: BLE001 — no worker yet, or the run just closed
+            return [], seen
+        total = int(_field(snap, "total") or 0)
+        lines = list(_field(snap, "lines") or [])
+        fresh = max(0, min(total - seen, len(lines)))
+        return (lines[-fresh:] if fresh else []), max(seen, total)
+
+
+_CANCELLING: set[asyncio.Future] = set()
+
+
+async def _uninterrupted(work: Any) -> None:
+    """Await ``work`` in its own task: a cancel of the caller does not stop it."""
+    job = asyncio.ensure_future(work)
+    _CANCELLING.add(job)  # the loop itself keeps only a weak reference
+    job.add_done_callback(_CANCELLING.discard)
+    await asyncio.shield(job)
+
+
+async def _abandon(start: asyncio.Future, client: Any, task_id: str) -> None:
+    """Cancel a task whose start was not confirmed; it may not exist."""
+    try:
+        await start
+    except Exception as exc:  # noqa: BLE001 — accepted or not, cancel by id
+        logger.warning("chat task %s may not have started: %s", task_id, exc)
+    await _cancel(client.get_workflow_handle(task_id), task_id)
+
+
+async def _cancel(handle: Any, task_id: str) -> None:
+    try:
+        await handle.cancel()
+    except Exception as exc:  # noqa: BLE001 — never started, already gone or unreachable
+        logger.warning("could not cancel chat task %s: %s", task_id, exc)
+
+
+def _field(obj: Any, name: str) -> Any:
+    """Read ``name`` from a dataclass or from the dict Temporal decodes without a type hint."""
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)

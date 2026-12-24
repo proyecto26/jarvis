@@ -62,6 +62,9 @@ class ShellRequest:
     timeout_s: int
     purpose: str = ""
     task: str = ""  # the user's original task: trusted scope for the gate
+    #: Where the task expects its commands to run (see ``boundary_of``). A worker
+    #: whose own boundary differs refuses; empty never matches.
+    boundary: str = ""
 
 
 @dataclass
@@ -99,6 +102,23 @@ def sandbox_network() -> str:
     """Docker network mode for the sandbox. Default ``none``: a command can
     damage the mounted folder but cannot send its contents anywhere."""
     return os.getenv("DURABLEHAND_SANDBOX_NETWORK", "").strip() or "none"
+
+
+def boundary_of(network: str | None) -> str:
+    """Names where commands run: ``host``, or ``docker:<network>``. The network is
+    included because gaining one weakens the boundary the task started with."""
+    return "host" if network is None else f"docker:{network}"
+
+
+def boundary_problem(expected: str) -> str:
+    """Why this worker may not handle a command of a task that started with
+    ``expected``; "" when it may. Any worker on the queue can receive any
+    command, so each one compares the task's boundary with its own settings."""
+    actual = boundary_of(sandbox_network() if sandbox_enabled() else None)
+    if expected == actual:
+        return ""
+    return (f"the task's execution boundary is {expected or 'not stated'} but this worker's "
+            f"is {actual}; all workers on a queue need the same DURABLEHAND_SANDBOX settings")
 
 
 def sandbox_workdir_ok(workdir: str) -> bool:
@@ -201,8 +221,10 @@ async def _docker(*args: str, timeout: float = 120.0) -> tuple[int, str]:
 
 async def sandbox_ensure(workdir: str, name: str) -> tuple[bool, str]:
     """Make sure the task's container is running. Returns (started_now, error)."""
-    code, out = await _docker("inspect", "-f", "{{.State.Running}}", name, timeout=30)
-    if code == 0 and out == "true":
+    code, out = await _docker("inspect", "-f", "{{.State.Running}} {{.HostConfig.NetworkMode}}",
+                              name, timeout=30)
+    # A container left by a worker with another network setting is replaced.
+    if code == 0 and out == f"true {sandbox_network()}":
         return False, ""
     await _docker("rm", "-f", name, timeout=60)
     # A first run may have to pull the image.
@@ -296,6 +318,8 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
 async def dh_assess_shell(req: ShellRequest) -> GateDecision:
     from triforce.decision import assess_shell_command
 
+    if problem := boundary_problem(req.boundary):
+        return GateDecision("deny", problem)
     if not os.path.isdir(req.workdir):
         return GateDecision("deny", f"working directory does not exist: {req.workdir}")
     if not workdir_allowed(req.workdir):
@@ -458,6 +482,8 @@ async def dh_run_shell(req: ShellRequest) -> ShellResult:
     """Run one command; heartbeat every 5 s; kill the process tree on timeout/cancel."""
     from triforce.decision.shell_policy import child_env
 
+    if problem := boundary_problem(req.boundary):
+        return ShellResult(f"not run: {problem}", exit_code=-2)
     if not os.path.isdir(req.workdir):
         # Fail closed: never fall back to the worker's own directory.
         return ShellResult(f"not run: working directory does not exist: {req.workdir}",

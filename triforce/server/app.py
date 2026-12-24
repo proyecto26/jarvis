@@ -242,6 +242,8 @@ class Connection:
                 chunk = await self._next_chunk(stream, cancel_waiter)
                 if chunk is None:
                     break
+                if not chunk:
+                    continue  # keep-alive from a long-running responder
                 if first:
                     await self._set_agent_state("speaking")
                     first = False
@@ -319,6 +321,14 @@ def create_app() -> "FastAPI":
 
     @fastapi_app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
+        from triforce.server.origins import origin_allowed
+
+        origin = ws.headers.get("origin")
+        if not origin_allowed(origin):
+            # Closing before accept answers the handshake with HTTP 403.
+            logger.warning("refused WebSocket from origin %r", origin)
+            await ws.close(code=1008)
+            return
         await Connection(ws).run()
 
     return fastapi_app

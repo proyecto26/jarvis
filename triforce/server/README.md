@@ -63,6 +63,47 @@ Server → client, per connection:
 
 Connections are stateless: no resume or replay after reconnect.
 
+## Allowed origins
+
+Any page in a browser on this machine can try to open the WebSocket, and
+browsers do not block that: the server refuses the handshake (HTTP 403) unless
+the `Origin` is known. Defaults: `http://127.0.0.1:5173`, `http://localhost:5173`
+(Vite dev), the same hosts on `:4173` (preview), and `file://` for the packaged
+desktop shell. A client that sends no `Origin` (a script, the selftest) is
+accepted. `DANTE_UI_ALLOWED_ORIGINS` (comma-separated) replaces the list.
+
+`file://` is also the origin of any HTML file opened from disk, so it is left
+out by default when `DANTE_CHAT_BACKEND=durablehand`: the packaged desktop app
+then falls back to its demo persona unless you add `file://` to
+`DANTE_UI_ALLOWED_ORIGINS`. A refused origin looks like "server unreachable" in
+the UI; the server log names the origin it refused.
+
+## DurableHand task path (opt-in)
+
+With `DANTE_CHAT_BACKEND=durablehand`, each `chat.send` starts one
+`DurableHandWorkflow` and the reply streams its progress lines (`› $ command
+-> exit 0`) followed by the answer and the harness meter line.
+
+Server environment:
+
+- `DANTE_CHAT_MODEL` — model id from `triforce/llm/models.yaml` (required).
+- `DANTE_CHAT_WORKDIR` — absolute folder the agent works in (required).
+- `DANTE_CHAT_MAX_TURNS` (default 30), `DANTE_CHAT_MAX_MINUTES` (default 20).
+
+It needs a Temporal server and a worker on the same machine started with
+`DURABLEHAND_ENABLED=1`, `DURABLEHAND_SANDBOX=docker` and the same folder in
+`DURABLEHAND_WORKDIRS`.
+
+The chat has no approval flow and does not pass through the Judge, so these
+tasks are started with `require_sandbox`: a worker that is not in sandbox mode
+refuses the task and runs nothing. Every command also carries the boundary the
+task started with, and a worker with other `DURABLEHAND_SANDBOX` or
+`DURABLEHAND_SANDBOX_NETWORK` settings refuses it. Give all workers on a queue
+the same settings. The folder is mounted writable, so point it
+at a git repository or a copy. `chat.cancel` and a dropped connection cancel
+the task. Each message is a new task; the last three exchanges of the
+connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
+
 ## Real Executor vs simulated
 
 At connection time the server picks a responder (`triforce/server/executor.py`):
