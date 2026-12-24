@@ -190,13 +190,18 @@ def most_tokens(text: str) -> int:
 
 
 def context_cut(sent: SentPrompt, messages: list[dict], tools: list[dict],
-                window: int, reported: int) -> bool:
-    """True when the server counted clearly fewer prompt tokens than were sent."""
+                window: int, reported: int, counted: int = 0) -> bool:
+    """True when the server counted clearly fewer prompt tokens than were sent.
+    ``counted`` is the server's own count of the new text, when it was asked."""
     added, removed, new = _delta(sent, messages, tools)
     kept = sent.tokens - _bytes(removed)
     # Fewer than what is still there from the last prompt: a cut, however little
     # was added. ``sent.tokens`` may itself be low after an unseen cut.
     if reported < kept - CUT_SLACK_TOKENS:
+        return True
+    # Compared with that count, whatever size the server says it has. The quarter
+    # allows for the chat template and for JSON escapes it renders differently.
+    if counted and sent.tokens and reported < kept + counted * 3 // 4 - CUT_SLACK_TOKENS:
         return True
     # Below this bound everything must have fitted.
     if sent.tokens + sum(map(_bytes, added)) + 8 * (new + 1) < window:

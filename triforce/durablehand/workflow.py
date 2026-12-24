@@ -225,7 +225,7 @@ class DurableHandWorkflow:
                 system = build_system_prompt(profile, self._notes, "sh, Linux",
                                              "/workspace", info.sandbox_network)
             messages = render_messages(info.provider, system, self._history)
-            need = 0
+            need = counted = 0
             if window:
                 base, added = next_prompt(sent, messages, tools)
                 need = base + most_tokens(added)
@@ -288,7 +288,8 @@ class DurableHandWorkflow:
                 why = None
                 if turn.overflow:
                     why = "the server refused the prompt as too long"
-                elif used and context_cut(sent, messages, tools, window, used):
+                elif used and context_cut(sent, messages, tools, window, used,
+                                         counted):
                     why = (f"the server read only {used} prompt tokens of a longer "
                            "conversation, so part of it was dropped and the answer "
                            "was not acted on")

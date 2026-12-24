@@ -355,7 +355,8 @@ async def test_a_count_without_usage_is_not_zero(env):
     assert r.status == "context_full" and len(ASKED) == 1
 
 
-async def test_an_answer_from_a_smaller_instance_is_dropped(env, monkeypatch):
+@pytest.mark.parametrize("seen", [4096, None])  # None: the size lookup failed
+async def test_an_answer_from_a_smaller_instance_is_dropped(env, monkeypatch, seen):
     # Counted by the 8192 instance, answered by the 4096 one from a cut prompt that
     # is still too long to look cut.
     ran = []
@@ -367,9 +368,10 @@ async def test_an_answer_from_a_smaller_instance_is_dropped(env, monkeypatch):
 
     monkeypatch.setitem(globals(), "fake_shell", shell)
     r = await run(env, turn(calls=[big(6000)], used=2022, ctx=8192),
-                  turn(calls=[call("x", "shell", command="ls after")], used=3700, ctx=4096),
+                  turn(calls=[call("x", "shell", command="ls after")], used=3700, ctx=seen),
                   turn("never"), loaded=8192, counts=[counted(4400, ctx=8192)] * 2)
-    assert r.status == "context_full" and "loaded with 4096" in r.answer
+    assert r.status == "context_full"
+    assert ("loaded with 4096" if seen else "part of it was dropped") in r.answer
     assert len(ASKED) == 2 and ran == ["ls ab"]
 
 

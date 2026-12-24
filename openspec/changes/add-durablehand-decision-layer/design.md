@@ -298,7 +298,8 @@ request option turns that off. A message that cannot be dropped returns 400.
   one short extra call, only near the limit, and does not stop prompts that fit.
   Removed notes are credited at 8 chars per token (2.2 digit-heavy).
 - Check 2 is the backstop: a count below what the last prompt still holds is a
-  cut; otherwise the new text is assumed to have 8 (2.2) chars per token.
+  cut. If the new text was counted, three quarters of that count must show up
+  too; otherwise it is assumed to have 8 (2.2) chars per token.
 
 Limits: the count of the new text ignores how the chat template frames each
 message (8 tokens a message are added; the reply room absorbs the rest). The
