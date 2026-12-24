@@ -80,6 +80,12 @@ class OllamaProvider(Provider):
         }
         if "max_tokens" in params:
             body["options"]["num_predict"] = params["max_tokens"]
+        if "num_ctx" in params:
+            # A fixed window: without it Ollama picks one from free VRAM and drops the
+            # oldest messages when the prompt is longer, without an error.
+            body["options"]["num_ctx"] = params["num_ctx"]
+            body["truncate"] = False
+            body["shift"] = False
         if tools:
             body["tools"] = tools
 
@@ -88,7 +94,16 @@ class OllamaProvider(Provider):
             json=body,
             timeout=params.get("timeout_seconds", 60),
         )
-        r.raise_for_status()
+        if r.is_error:
+            # raise_for_status() drops the body, where Ollama says what went wrong.
+            try:
+                detail = r.json().get("error", "")
+            except ValueError:
+                detail = r.text
+            raise httpx.HTTPStatusError(
+                f"Ollama returned {r.status_code}: {detail or r.reason_phrase}",
+                request=r.request, response=r,
+            )
         return self.parse_response(r.json(), model_base_id)
 
     def parse_response(self, data: dict, model_base_id: str) -> ProviderResponse:

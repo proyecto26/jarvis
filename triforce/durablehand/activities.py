@@ -294,7 +294,9 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
             req.messages,
             req.tools or None,
             {"temperature": req.temperature, "max_tokens": req.max_tokens,
-             "timeout_seconds": 300},
+             "timeout_seconds": 300,
+             # The window the meter reports; Ollama must not pick a smaller one.
+             "num_ctx": model.context_window},
         )
     except Exception as exc:  # noqa: BLE001
         status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(

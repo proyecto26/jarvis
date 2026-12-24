@@ -111,8 +111,7 @@ def test_ollama_round_trips_tool_calls(monkeypatch):
     sent = {}
 
     class R:
-        def raise_for_status(self):
-            pass
+        is_error = False
 
         def json(self):
             return {"message": {"content": "", "tool_calls": [
@@ -127,11 +126,49 @@ def test_ollama_round_trips_tool_calls(monkeypatch):
     monkeypatch.setattr(httpx, "post", post)
     resp = OllamaProvider(host="http://ollama.test").generate(
         "m", [{"role": "user", "content": "hi"}], [{"type": "function", "function": {}}],
-        {"max_tokens": 4096, "timeout_seconds": 300})
+        {"max_tokens": 4096, "timeout_seconds": 300, "num_ctx": 32000})
     assert sent["url"].endswith("/api/chat") and sent["timeout"] == 300
     assert sent["body"]["options"]["num_predict"] == 4096 and sent["body"]["tools"]
+    # a fixed window, and an oversized prompt fails instead of losing its oldest turns
+    assert sent["body"]["options"]["num_ctx"] == 32000
+    assert sent["body"]["truncate"] is False and sent["body"]["shift"] is False
     assert [c["args"] for c in resp.function_calls] == [{"command": "ls"}, {"op": "set"}]
     assert resp.usage == {"input": 120, "output": 8, "cached": 0}
+
+
+def test_ollama_error_keeps_ollamas_message(monkeypatch):
+    import httpx
+
+    from triforce.llm.providers.ollama import OllamaProvider
+
+    req = httpx.Request("POST", "http://ollama.test/api/chat")
+    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: httpx.Response(
+        400, json={"error": "input length exceeds the context length"}, request=req))
+    with pytest.raises(httpx.HTTPStatusError) as e:
+        OllamaProvider(host="http://ollama.test").generate("m", [], None, {"num_ctx": 4096})
+    assert "exceeds the context length" in str(e.value)
+    assert e.value.response.status_code == 400  # still non-retryable in dh_llm_turn
+
+
+@pytest.mark.asyncio
+async def test_llm_turn_sends_the_window_the_meter_reports(monkeypatch):
+    from temporalio.testing import ActivityEnvironment
+
+    from triforce.durablehand import activities as a
+    from triforce.llm.providers import registry as providers
+    from triforce.llm.providers.base import ProviderResponse
+    from triforce.llm.registry import get_registry
+
+    seen = {}
+
+    class Fake:
+        def generate(self, base_id, messages, tools, params):
+            seen.update(params)
+            return ProviderResponse(text="ok")
+
+    monkeypatch.setattr(providers, "get_provider", lambda name: Fake())
+    await ActivityEnvironment().run(a.dh_llm_turn, a.LLMTurnRequest("gemma-4-12b", []))
+    assert seen["num_ctx"] == get_registry().get("gemma-4-12b").context_window
 
 
 def test_ollama_models_can_drive_the_loop():
