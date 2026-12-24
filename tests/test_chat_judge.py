@@ -328,12 +328,13 @@ async def test_context_is_clipped_again_once_a_task_runs(tmp_path):
 
 
 async def test_an_oversized_pending_request_is_not_cut(tmp_path):
-    responder, client = _chat(tmp_path, _result("ask", "Which folder?"))
+    responder, client = _chat(tmp_path, _result("unknown_outcome", "check it", turns=3))
     await _collect(responder, "x" * 30000 + LIMIT)
-    text = "".join(await _collect(responder, "the 2024 folder"))
+    text = "".join(await _collect(responder, "continue"))
     assert "one complete message" in text and len(client.started) == 1
-    await _collect(responder, "list the files")
-    assert client.started[-1][1].task == "list the files"
+    await _collect(responder, "append the rows")
+    task = client.started[-1][1].task
+    assert len(task) < 1000 and "Part of it may have run" in task
 
 
 @pytest.mark.parametrize("ending", ["cancel", "failure", "start"])
@@ -391,3 +392,22 @@ async def test_a_task_cut_by_its_budget_keeps_its_limits(tmp_path):
     await _collect(responder, LONG)
     await _collect(responder, "continue")
     assert LIMIT in client.started[-1][1].task
+
+
+async def test_a_result_that_arrives_while_polling_is_recorded(tmp_path):
+    responder, client = _chat(tmp_path, _result("done", "Deleted 3 files.", turns=2))
+
+    async def stuck(handle, seen):
+        await asyncio.Event().wait()
+
+    responder._new_steps = stuck
+    reader = asyncio.ensure_future(_collect(responder, "delete them"))
+    await asyncio.sleep(0.05)
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    del responder._new_steps
+    assert not client.handle.cancelled
+    await _collect(responder, "thanks")
+    task = client.started[-1][1].task
+    assert "Deleted 3 files." in task and "did not finish" not in task

@@ -38,6 +38,9 @@ CONTEXT_CHARS = 1500
 # Requests that have not run ride along uncut, up to this many characters.
 OPEN_CHARS = 20000
 STOPPED = "[stopped] This did not finish. Part of it may have run; check before repeating it."
+TOO_LONG = ("(an earlier request, too long to repeat here)",
+            "[stopped] It did not finish. Part of it may have run; check the folder before "
+            "repeating any change.")
 
 
 def chat_backend_is_durablehand(env=None) -> bool:
@@ -132,10 +135,12 @@ class DurableHandResponder:
 
         pending = self._earlier[len(self._earlier) - self._open:]
         if sum(len(asked) + len(answered) for asked, answered in pending) > OPEN_CHARS:
-            self._earlier.clear()
-            self._open = 0
-            yield ("Nothing was run: the earlier request is too long to carry into this "
-                   "message. Send it again as one complete message.")
+            # The text goes, but not the warning that some of it may have run.
+            self._earlier[:] = [TOO_LONG]
+            self._open = 1
+            yield ("Nothing was run for this message: the earlier request did not finish and "
+                   "is too long to carry along. Check what it already changed, then send what "
+                   "is left as one complete message.")
             return
 
         from triforce.durablehand.core import Budget, durablehand_task_queue
@@ -187,7 +192,9 @@ class DurableHandResponder:
             # Before anything else can interrupt: the task's outcome is known.
             reply = self._settle(text, result)
         finally:
-            if not finished:
+            if not finished and _succeeded(result_task):
+                self._settle(text, result_task.result())
+            elif not finished:
                 result_task.cancel()
                 await _uninterrupted(_cancel(handle, task_id))
 
@@ -251,6 +258,10 @@ async def _cancel(handle: Any, task_id: str) -> None:
         await handle.cancel()
     except Exception as exc:  # noqa: BLE001 — never started, already gone or unreachable
         logger.warning("could not cancel chat task %s: %s", task_id, exc)
+
+
+def _succeeded(task: asyncio.Future) -> bool:
+    return task.done() and not task.cancelled() and task.exception() is None
 
 
 def _field(obj: Any, name: str) -> Any:
