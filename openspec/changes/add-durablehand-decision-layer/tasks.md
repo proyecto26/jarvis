@@ -39,7 +39,7 @@
 ## 7. Follow-ups (not in this change)
 - [ ] 7.1 `desktop` tool inside DurableHand (observe → decide → act → verify)
 - [ ] 7.2 Judge bridge consuming `pending_approval`
-- [ ] 7.3 Gemini/Ollama adapters that round-trip tool calls
+- [ ] 7.3 Gemini adapter that round-trips tool calls (Ollama dropped: local models run on LM Studio)
 - [x] 7.4 Sandbox boundary for approved commands (Docker, first cut: design §13)
 - [ ] 7.5 Calibration set for the decision model (≥200 labelled commands)
 - [ ] 7.6 Route the UI chat path through the Judge/gate
