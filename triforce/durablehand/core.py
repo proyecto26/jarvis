@@ -419,7 +419,7 @@ def render_messages(provider: str, system: str, history: list[dict]) -> list[dic
 
     History items: ``{"role": "user"|"assistant"|"tool", "content": str,
     "tool_calls": [{"id","name","args"}], "tool_call_id": str, "name": str}``.
-    OpenAI-compatible providers (lmstudio, ollama) get native tool messages;
+    LM Studio gets native OpenAI tool messages;
     others get tool traffic flattened into text so nothing is lost.
     """
     import json as _json

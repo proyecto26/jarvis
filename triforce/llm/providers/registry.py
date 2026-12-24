@@ -38,13 +38,6 @@ def _initialize_default_providers() -> None:
         logger.debug("Gemini provider unavailable: %s", exc)
 
     try:
-        from triforce.llm.providers.ollama import OllamaProvider
-
-        register_provider(OllamaProvider())
-    except Exception as exc:
-        logger.debug("Ollama provider unavailable: %s", exc)
-
-    try:
         from triforce.llm.providers.lmstudio import LMStudioProvider
 
         register_provider(LMStudioProvider())

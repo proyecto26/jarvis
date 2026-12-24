@@ -29,7 +29,7 @@ class ProviderResponse:
 class Provider(ABC):
     """Base class for all router providers."""
 
-    #: Stable identifier used by the registry (e.g. ``"gemini"``, ``"ollama"``).
+    #: Stable identifier used by the registry (e.g. ``"gemini"``, ``"lmstudio"``).
     name: str = ""
 
     @abstractmethod
