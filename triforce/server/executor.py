@@ -63,17 +63,14 @@ def executor_available() -> bool:
 
 
 def _executor_is_local() -> bool:
-    """The Executor was built on LM Studio, which needs no Gemini key."""
+    """The Executor runs on LM Studio now, which needs no Gemini key."""
     try:
         from triforce.config import Config
 
-        if not Config.router_enabled():
-            return False
-        from triforce.agents.executor.agent import executor_agent
-
-        return not isinstance(executor_agent.model, str)
+        return Config.router_enabled() and not isinstance(
+            Config.model_for("executor", Config.EXECUTOR_MODEL), str)
     except Exception as exc:  # noqa: BLE001 — degrade to the demo, never crash
-        logger.warning("Could not load the Executor: %s", exc)
+        logger.warning("Could not resolve the Executor's model: %s", exc)
         return False
 
 
@@ -203,7 +200,11 @@ class RealExecutorResponder:
 
         from triforce.agents.executor.agent import executor_agent
 
-        self._runner = InMemoryRunner(agent=executor_agent, app_name=self._APP_NAME)
+        # A copy: a /model from another connection must not switch the model of a
+        # request that is already running on this one.
+        self._agent = executor_agent.clone()
+        self._model_id: Optional[str] = None  # registry id, once resolved
+        self._runner = InMemoryRunner(agent=self._agent, app_name=self._APP_NAME)
         self._session_id: Optional[str] = None
         # ADK sessions are strictly sequential conversations: overlapping
         # run_async calls on one session interleave history appends in
@@ -212,6 +213,23 @@ class RealExecutorResponder:
         # connection's session — the connection layer also serializes
         # exchanges, but the invariant belongs to the session owner.
         self._invocation_lock = asyncio.Lock()
+
+    def _refresh_model(self) -> None:
+        """Before a message: follow /model, or leave the fallback once the chosen
+        model can be served. A conversation already on its chosen model stays there
+        even if a probe fails, so a slow answer never moves it to the cloud."""
+        from triforce.config import Config
+
+        if not Config.router_enabled():
+            return
+        from triforce.llm.adk import agent_model
+        from triforce.llm.router import get_router
+
+        if get_router().options("executor")[0][0].id == self._model_id:
+            return
+        model, adk = agent_model("executor")
+        if model.id != self._model_id:
+            self._agent.model, self._model_id = adk, model.id
 
     async def _ensure_session(self) -> str:
         if self._session_id is None:
@@ -239,6 +257,7 @@ class RealExecutorResponder:
         # connection layer guarantees the generator is always finalized
         # (aclose) so the lock is released even on cancel/abandonment.
         async with self._invocation_lock:
+            await asyncio.to_thread(self._refresh_model)
             session_id = await self._ensure_session()
             content = types.Content(role="user", parts=[types.Part(text=text)])
 

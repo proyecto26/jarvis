@@ -1,5 +1,7 @@
 # Proposal: add-model-preferences-and-topic-routing
 
+> The runtime preference part is replaced by `add-model-command`.
+
 ## Why
 
 The LLM router (change `add-specialized-llm-router`, implemented on branch `autoresearch/memory-optimization-2026-03-22`) picks models per *agent role* via YAML policies, but it cannot (a) reach any frontier model besides Gemini — only `gemini.py` and `ollama.py` providers exist, (b) let the operator change an agent's default model at runtime the way hermes-agent's `/model [provider:model]` or OpenClaw's per-agent model config do, or (c) look at the *content* of a query and dispatch it to a topic-specialized local model (e.g. a fine-tuned Gemma 4). The 2026-07-12 harness research (`examples/README.md`) showed every serious harness converged on runtime model switching; DANTE's router proposal already reserved "cheap classification, intent routing" as an edge-model use case but never specified the stage.

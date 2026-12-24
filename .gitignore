@@ -1,6 +1,8 @@
 # Runtime outputs only — specs should be committed
 journal/*
 !journal/.gitkeep
+# Choices made with /model
+memory/model_pins.json
 knowledge/*
 !knowledge/.gitkeep
 *.pyc

@@ -104,6 +104,30 @@ at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
 connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
 
+## Changing a model: `/model`
+
+With `DANTE_ROUTER=on`, a chat message that starts with `/model` is answered by
+the server and never reaches an agent:
+
+- `/model` lists every agent, its model, where that comes from, and whether its
+  provider can serve it.
+- `/model <agent>` shows one agent and the models it may use.
+- `/model <agent> <model-id>` sets and saves the model. `all` sets every agent.
+- `/model <agent> <model-id> --session` sets it until this server stops.
+- `/model <agent> default` goes back to `triforce/llm/agents.yaml`.
+
+A session choice outranks a saved one, and both outrank `agents.yaml`. Saving a
+model drops that agent's session choice. Saved choices live in
+`memory/model_pins.json`, which git ignores.
+
+The Executor follows a change from the next message on every connection. The
+other agents do not run in this server: other processes read saved choices when
+they build them. If the chosen model cannot be served, the agent uses its
+fallback until it can (provider checks are cached for 30 seconds). An agent with
+no cloud model in `agents.yaml` refuses one here too.
+
+`chat_judge` is listed read-only, and DurableHand tasks keep `DANTE_CHAT_MODEL`.
+
 ## Real Executor vs simulated
 
 At connection time the server picks a responder (`triforce/server/executor.py`):

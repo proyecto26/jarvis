@@ -1,9 +1,10 @@
 """Router — picks the model for each RouteRequest from the agent table.
 
-``agents.yaml`` names one model and an optional fallback per agent. The router
-returns the model when its provider answers, the fallback otherwise, and the
-model itself when the agent has no fallback. Every decision is logged via the
-observability module.
+``agents.yaml`` names one model and an optional fallback per agent; ``/model``
+can choose another model (see ``pins.py``). The router returns the chosen model
+when its provider can serve it, the fallback otherwise, and the chosen model
+itself when the agent has no fallback. Every decision is logged via the
+observability module, with where the model came from.
 
 Privacy contract: a ``local-only`` request never gets a cloud model. It raises
 ``LocalOnlyRouteFailure`` when the agent has no local one.
@@ -13,15 +14,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Optional
 
+from triforce.llm import pins
 from triforce.llm.agent_table import AgentModels, load_agent_table
 from triforce.llm.errors import LocalOnlyRouteFailure, NoCandidateError
 from triforce.llm.observability import log_decision
 from triforce.llm.providers import get_provider
 from triforce.llm.registry import Registry, get_registry
 from triforce.llm.types import Model, RouteDecision, RouteRequest
+
+logger = logging.getLogger(__name__)
 
 #: For an agent that is not in the table.
 DEFAULT_MODEL_ID = "gemini-3.5-flash"
@@ -40,9 +45,10 @@ def _signature(request: RouteRequest) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
-def _provider_healthy(model: Model) -> bool:
+def provider_serves(model: Model) -> bool:
     provider = get_provider(model.provider)
-    return provider is not None and provider.health(timeout_ms=200)
+    return (provider is not None and provider.health(timeout_ms=200)
+            and provider.has_model(model.base_id))
 
 
 class Router:
@@ -58,9 +64,45 @@ class Router:
         """The agent's row in the table, or None."""
         return self._agents.get(agent)
 
+    @property
+    def agents(self) -> list[str]:
+        return list(self._agents)
+
+    def local_only(self, agent: str) -> bool:
+        """True when the agent's row names no cloud model: it never gets one."""
+        row = self._agents[agent]
+        return all(self._model(i).is_local for i in (row.model, row.fallback) if i)
+
+    def options(self, agent: str) -> list[tuple[Model, str]]:
+        """(model, where it comes from), in the order to try them."""
+        row = self._agents.get(agent)
+        if row is None:
+            return [(self._model(DEFAULT_MODEL_ID), "default")]
+        options = [self._pinned(agent) or (self._model(row.model), "table")]
+        if row.fallback:
+            options.append((self._model(row.fallback), "fallback"))
+        return options
+
+    def _pinned(self, agent: str) -> Optional[tuple[Model, str]]:
+        for source, chosen in (("session", pins.session_pins()), ("saved", pins.saved_pins())):
+            if agent not in chosen:
+                continue
+            model = self._registry.get(chosen[agent])
+            # The registry or the table may have changed since it was chosen.
+            if model is None or (not model.is_local and self.local_only(agent)):
+                logger.warning("ignoring the %s model %r for agent %s: %s", source, chosen[agent],
+                               agent, "not in models.yaml" if model is None
+                               else "the agent is local only")
+                continue
+            return model, source
+        return None
+
     def route(self, request: RouteRequest) -> RouteDecision:
         """Resolve a single routing decision."""
-        options = self._options(request)
+        if request.forced_model_id:
+            options = [(self._model(request.forced_model_id), "forced")]
+        else:
+            options = self.options(request.agent)
         reasoning: list[str] = []
         if request.privacy_class == "local-only":
             allowed = [(m, why) for m, why in options if m.is_local]
@@ -81,9 +123,9 @@ class Router:
 
         # The last option is used whether or not its provider answers.
         for depth, (model, why) in enumerate(options):
-            if depth == len(options) - 1 or _provider_healthy(model):
+            if depth == len(options) - 1 or provider_serves(model):
                 break
-            reasoning.append(f"skip {model.id}: provider {model.provider} does not answer")
+            reasoning.append(f"skip {model.id}: provider {model.provider} does not serve it")
         reasoning.append(f"picked {model.id} ({why})")
 
         adapters = self._registry.find_adapters_for(model.id, request.task_type)
@@ -98,18 +140,6 @@ class Router:
         )
         log_decision(request, decision, reason=why)
         return decision
-
-    def _options(self, request: RouteRequest) -> list[tuple[Model, str]]:
-        """(model, where it comes from), in the order to try them."""
-        if request.forced_model_id:
-            return [(self._model(request.forced_model_id), "forced")]
-        row = self._agents.get(request.agent)
-        if row is None:
-            return [(self._model(DEFAULT_MODEL_ID), "default")]
-        options = [(self._model(row.model), "table")]
-        if row.fallback:
-            options.append((self._model(row.fallback), "fallback"))
-        return options
 
     def _model(self, model_id: str) -> Model:
         model = self._registry.get(model_id)
