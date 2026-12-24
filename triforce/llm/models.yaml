@@ -6,7 +6,7 @@
 #
 # Fields:
 #   id              — internal identifier; agent policies refer to models by id
-#   provider        — must match a registered provider name (gemini, ollama)
+#   provider        — must match a registered provider name (gemini, lmstudio)
 #   base_id         — provider-specific model identifier
 #   capabilities    — list of capability tags (reasoning, tools, vision, ...)
 #   context_window  — max input tokens the model accepts
@@ -56,80 +56,6 @@ models:
     supports_tools: true
     supports_vision: true
     tags: [tier:cloud, family:gemini, role:cheap]
-
-  # --- Specialized local (Nemotron via Ollama) ---
-  - id: nemotron-nano-9b
-    provider: ollama
-    base_id: nemotron:nano-9b-v2
-    capabilities: [reasoning, tools, function_calling]
-    context_window: 128_000
-    p95_latency_ms: 600
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:local, family:nemotron, role:fast]
-
-  - id: nemotron-super-49b
-    provider: ollama
-    base_id: nemotron:super-49b-v2
-    capabilities: [reasoning, tools, function_calling, long_context]
-    context_window: 128_000
-    p95_latency_ms: 1_200
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:local, family:nemotron, role:deep]
-
-  # --- Edge / on-device (Gemma 4 via Ollama) ---
-  - id: gemma-4-1b
-    provider: ollama
-    base_id: gemma4:1b
-    capabilities: [low_latency, low_cost]
-    context_window: 32_000
-    p95_latency_ms: 80
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: false
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:tiny]
-
-  - id: gemma-4-4b
-    provider: ollama
-    base_id: gemma4:4b
-    capabilities: [reasoning, tools, function_calling, low_latency, low_cost]
-    context_window: 128_000
-    p95_latency_ms: 200
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:fast]
-
-  - id: gemma-4-12b
-    provider: ollama
-    base_id: gemma4:12b
-    capabilities: [reasoning, tools, function_calling, long_context]
-    context_window: 128_000
-    p95_latency_ms: 500
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:balanced]
-
-  - id: gemma-4-27b
-    provider: ollama
-    base_id: gemma4:27b
-    capabilities: [reasoning, tools, function_calling, long_context]
-    context_window: 128_000
-    p95_latency_ms: 900
-    cost_per_1k_tokens_usd: 0.0
-    is_local: true
-    supports_tools: true
-    supports_vision: false
-    tags: [tier:edge, family:gemma, role:deep]
 
   # --- Local via LM Studio (OpenAI-compatible, http://localhost:1234/v1) ---
   # base_id = the identifier printed by `lms ls`. Sized for a 32 GB GPU.

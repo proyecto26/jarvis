@@ -44,7 +44,6 @@ class Config:
     # --- Memory backend selection ---
     # Embedding backend used by triforce/memory/episodic.py.
     # Options: "sentence-transformers" (default — local, MiniLM-L6-v2),
-    #          "ollama" (local nomic-embed-text via Ollama),
     #          "gemini" (cloud fallback).
     EMBEDDING_BACKEND: str = os.getenv("EMBEDDING_BACKEND", "sentence-transformers")
     EPISODIC_DB_PATH: Path = Path(
