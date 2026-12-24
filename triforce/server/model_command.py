@@ -70,6 +70,7 @@ def _list(router) -> str:
     lines = [_line(router, agent) for agent in router.agents]
     lines.append(f"{CHAT_JUDGE}: {_chat_judge()} (read-only, set by DANTE_JUDGE_MODEL on the "
                  "Temporal worker)")
+    lines.extend(_litellm_note())
     from triforce.server.durablehand import chat_backend_is_durablehand
 
     if chat_backend_is_durablehand():
@@ -110,6 +111,8 @@ def _set(router, agents: list[str], model_id: str, session: bool) -> str:
     if not provider_serves(model):
         lines.append(f"{_not_serving(model)} Until it does, an agent stays on its fallback.")
         lines.extend(_line(router, a) for a in agents)
+    if model.is_local:
+        lines.extend(_litellm_note())
     lines.append(_when(agents, session))
     return "\n".join(lines)
 
@@ -134,7 +137,7 @@ def _line(router, agent: str) -> str:
     options = router.options(agent)
     chosen, source = options[0]
     if provider_serves(chosen):
-        state = "has a key" if chosen.provider == "gemini" else "can serve it"
+        state = "has credentials" if chosen.provider == "gemini" else "can serve it"
         return f"{agent}: {chosen.id} ({_SOURCES[source]}), {_name(chosen)} {state}"
     if len(options) == 1:
         return (f"{agent}: {chosen.id} ({_SOURCES[source]}), no fallback. "
@@ -143,13 +146,23 @@ def _line(router, agent: str) -> str:
             f"({_SOURCES[source]}). {_not_serving(chosen)}")
 
 
+def _litellm_note() -> list[str]:
+    """ADK agents reach LM Studio through an optional package."""
+    from triforce.llm.adk import INSTALL_LITELLM, have_litellm
+
+    if have_litellm():
+        return []
+    return ["This server does not have litellm, so its Executor cannot use LM Studio models and "
+            f"stays on its fallback; {INSTALL_LITELLM}."]
+
+
 def _name(model) -> str:
     return _PROVIDERS.get(model.provider, model.provider)
 
 
 def _not_serving(model) -> str:
     if model.provider == "gemini":
-        return "Gemini has no API key."
+        return "Gemini has no credentials here."
     return f"{_name(model)} does not answer or does not have {model.base_id}."
 
 

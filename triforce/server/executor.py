@@ -44,11 +44,9 @@ def _force_simulated() -> bool:
 
 
 def _have_gemini_credentials() -> bool:
-    if os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
-        return True
-    if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in _TRUTHY:
-        return True
-    return False
+    from triforce.llm.providers.gemini import have_gemini_credentials
+
+    return have_gemini_credentials()
 
 
 def executor_available() -> bool:

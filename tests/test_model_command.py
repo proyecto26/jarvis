@@ -353,3 +353,36 @@ def test_choosing_the_model_in_use_is_logged_without_leaving_it(responder, serve
     rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     assert [(x["reason"], x["model_id"]) for x in rows if x["agent"] == "executor"][-2:] == [
         ("table", TABLE), ("session", TABLE)]
+
+
+# -- credentials and the optional extra ----------------------------------------------
+
+
+@pytest.mark.parametrize("env,ready", [
+    ({}, False), ({"GOOGLE_API_KEY": "x"}, True), ({"GEMINI_API_KEY": "x"}, True),
+    ({"GOOGLE_GENAI_USE_VERTEXAI": "true", "GOOGLE_CLOUD_PROJECT": "p"}, True)])
+def test_gemini_accepts_the_credentials_the_chat_accepts(monkeypatch, env, ready):
+    from triforce.llm.providers.gemini import GeminiProvider
+    from triforce.server.executor import _have_gemini_credentials
+
+    for name in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
+                 "GOOGLE_CLOUD_PROJECT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert GeminiProvider().health() is ready is _have_gemini_credentials()
+
+
+def test_without_litellm_the_fallback_is_announced_and_logged(monkeypatch, tmp_path):
+    from triforce.llm.adk import agent_model
+
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    monkeypatch.setitem(sys.modules, "google.adk.models.lite_llm", None)
+    for command in (f"/model executor {OTHER}", "/model"):
+        assert "uv sync --extra lmstudio" in model_command(command)
+    assert "lmstudio" not in model_command(f"/model executor {FLASH}")
+    model_command(f"/model executor {OTHER}")
+    assert agent_model("executor")[1] == FLASH
+    log, = (tmp_path / "journal" / "llm-routing").glob("*.jsonl")
+    last = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert (last["reason"], last["model_id"]) == ("fallback", FLASH)
