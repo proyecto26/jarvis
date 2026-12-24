@@ -277,6 +277,9 @@ by its id, because the server may have accepted it.
 Measured on LM Studio: a prompt of `n_ctx` tokens or more returns HTTP 200 with
 the middle of the conversation dropped (to roughly half the window), and no
 request option turns that off. A message that cannot be dropped returns 400.
+A first prompt (system and task) is such a case: with `gpt-oss-20b` and
+`nemotron-3-nano-4b` loaded at 4096, 4,099 to 9,838 tokens always returned 400. So
+a task that starts before the size is known still ends as `context_full`.
 
 - `LMStudioProvider.loaded_context` reads `/api/v0/models`. Each instance is its
   own id there, and a request for a model key may be served by another

@@ -5,11 +5,11 @@ import uuid
 import pytest
 from temporalio import activity
 from temporalio.converter import DataConverter
-from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
-from tests.test_durablehand import (
+from tests.test_durablehand import (  # noqa: F401
     call,
+    env,
     fake_assess,
     fake_shell,
     fake_stop,
@@ -227,16 +227,6 @@ def turn(text="", calls=(), used=100, out=10, ctx=4096, **kw):
 
 def big(chars):
     return call("c", "shell", command="ls " + "ab " * (chars // 3))
-
-
-@pytest.fixture
-async def env():
-    try:
-        e = await WorkflowEnvironment.start_time_skipping()
-    except Exception as exc:  # pragma: no cover
-        pytest.skip(f"Temporal test server unavailable: {exc}")
-    yield e
-    await e.shutdown()
 
 
 def counted(tokens, ctx=4096, **kw):
