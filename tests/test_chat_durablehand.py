@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from tests.integration import importorskip
 from triforce.server.durablehand import (
     ChatTaskConfig,
     DurableHandResponder,
@@ -11,7 +12,7 @@ from triforce.server.durablehand import (
     chat_backend_is_durablehand,
 )
 
-pytest.importorskip("temporalio")
+importorskip("temporalio")
 
 
 class FakeHandle:
