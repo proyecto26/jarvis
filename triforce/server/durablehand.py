@@ -3,10 +3,10 @@
 Enabled with ``DANTE_CHAT_BACKEND=durablehand``. Every ``chat.send`` starts one
 ``DurableHandWorkflow`` and streams its progress lines, then its answer.
 
-Safety boundary: the chat has no approval path and does not pass through the
-Judge, so every task is started with ``require_sandbox=True``. A worker that is
-not running commands in the container sandbox refuses the task and runs
-nothing.
+Safety boundary: the chat has no approval path, so every task is started with
+``require_sandbox=True``. A worker that is not running commands in the container
+sandbox refuses the task and runs nothing. Before that, a local Judge reviews
+the request (allow, ask or refuse); it does not replace the sandbox.
 
 Configuration (all read when the connection opens):
 
@@ -15,6 +15,7 @@ Configuration (all read when the connection opens):
   worker must also allow it through ``DURABLEHAND_WORKDIRS``)
 - ``DANTE_CHAT_MAX_TURNS``   model calls per task (default 30)
 - ``DANTE_CHAT_MAX_MINUTES`` wall-clock budget per task (default 20)
+- ``DANTE_CHAT_JUDGE``       ``off`` skips the Judge's review (on by default)
 
 Only stdlib is imported at module level; ``temporalio`` is imported on use.
 """
@@ -58,6 +59,7 @@ class ChatTaskConfig:
         self.workdir = str(env.get("DANTE_CHAT_WORKDIR", "")).strip()
         self.max_turns = int(_number(env, "DANTE_CHAT_MAX_TURNS", 30))
         self.max_minutes = _number(env, "DANTE_CHAT_MAX_MINUTES", 20)
+        self.judge = str(env.get("DANTE_CHAT_JUDGE", "")).strip().lower() != "off"
 
     def problem(self) -> str:
         if not self.model_id:
@@ -124,6 +126,7 @@ class DurableHandResponder:
             workdir=cfg.workdir,
             budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
             require_sandbox=True,
+            judge=cfg.judge,
         )
         client = await self._client_factory()
         task_id = f"chat-{uuid.uuid4()}"
@@ -168,7 +171,12 @@ class DurableHandResponder:
         status = _field(result, "status") or "error"
         answer = str(_field(result, "answer") or "").strip()
         meter = str(_field(result, "meter_line") or "").strip()
-        reply = answer if status == "done" else f"[{status}] {answer}"
+        if status in ("done", "ask"):
+            reply = answer
+        elif status == "refused":
+            reply = f"I won't start this task: {answer}"
+        else:
+            reply = f"[{status}] {answer}"
         self._earlier.append((text, reply))
         del self._earlier[:-CONTEXT_TURNS]
         yield "\n" + reply + (f"\n\n{meter}" if meter else "")

@@ -89,12 +89,36 @@ Server environment:
 - `DANTE_CHAT_MODEL` — model id from `triforce/llm/models.yaml` (required).
 - `DANTE_CHAT_WORKDIR` — absolute folder the agent works in (required).
 - `DANTE_CHAT_MAX_TURNS` (default 30), `DANTE_CHAT_MAX_MINUTES` (default 20).
+- `DANTE_CHAT_JUDGE` — `off` skips the Judge's review (on by default).
 
 It needs a Temporal server and a worker on the same machine started with
 `DURABLEHAND_ENABLED=1`, `DURABLEHAND_SANDBOX=docker` and the same folder in
 `DURABLEHAND_WORKDIRS`.
 
-The chat has no approval flow and does not pass through the Judge, so these
+### The Judge step
+
+Before a container starts or the agent's first model call, a local model reviews
+the request once (with the context the task carries) and answers:
+
+- `allow` — the task runs. Ordinary work in the folder, including editing and
+  deleting files there on request, is allowed.
+- `ask` — nothing runs; the reply is one question. Answer it in your next
+  message: the last three exchanges ride along, so the original request does.
+- `refuse` — nothing runs; the reply says why (only for clear harm).
+
+If the review cannot be done (model or server unavailable, timeout after 120 s,
+invalid reply, not a local model), nothing runs and the reply says how to fix
+it. The verdict shows in the progress lines. The Judge checks intent and clarity
+only: it is a model and can be wrong, the Docker sandbox is what enforces limits.
+
+The model is set on the **worker**: `DANTE_JUDGE_MODEL`, a registry id of a
+local LM Studio model (default `lms-gpt-oss-20b`, about 12 GB). If it differs
+from `DANTE_CHAT_MODEL`, LM Studio holds both, and they share GPU memory: a
+pair that does not fit is offloaded to system RAM, swapped or fails to load.
+Use the same id for both, or a small Judge model, on a tight GPU. Restart
+workers together: an older worker ignores the review request and runs the task.
+
+The chat has no approval flow, so these
 tasks are started with `require_sandbox`: a worker that is not in sandbox mode
 refuses the task and runs nothing. Every command also carries the boundary the
 task started with, and a worker with other `DURABLEHAND_SANDBOX` or
