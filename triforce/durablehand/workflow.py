@@ -23,6 +23,7 @@ localhost model servers and the desktop belong to one machine.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import asyncio
 from datetime import timedelta
 
 from temporalio import workflow
@@ -175,13 +176,18 @@ class DurableHandWorkflow:
             return await self._loop(inp, info)
         finally:
             # Best effort: the container also exits on its own after its TTL.
-            try:
-                await workflow.execute_activity(
-                    dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=90),
-                    retry_policy=RetryPolicy(maximum_attempts=2),
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            # A cancel that arrives now must not cancel the removal.
+            stop = asyncio.ensure_future(workflow.execute_activity(
+                dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=90),
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            ))
+            while not stop.done():
+                try:
+                    await asyncio.shield(stop)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    break
 
     async def _loop(self, inp: DurableHandInput, info: ModelInfo) -> DurableHandResult:
         meter = Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp())

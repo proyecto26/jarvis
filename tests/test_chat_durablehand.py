@@ -147,3 +147,23 @@ def test_build_task_keeps_only_recent_turns():
     task = build_task("now", earlier)
     assert "q2" not in task and "q3" in task and "q5" in task
     assert build_task("alone", []) == "alone"
+
+
+async def test_cancel_while_the_task_is_being_accepted(tmp_path):
+    handle = FakeHandle([{"total": 0, "lines": []}], None, hang=True)
+    responder, client = _responder(tmp_path, handle)
+    accepting = asyncio.Event()
+    start = client.start_workflow
+
+    async def slow_start(*args, **kwargs):
+        accepting.set()
+        await asyncio.sleep(0.05)
+        return await start(*args, **kwargs)
+
+    client.start_workflow = slow_start
+    reader = asyncio.ensure_future(_collect(responder, "long job"))
+    await accepting.wait()
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    assert client.started and handle.cancelled

@@ -126,14 +126,20 @@ class DurableHandResponder:
             require_sandbox=True,
         )
         client = await self._client_factory()
-        handle = await client.start_workflow(
+        start = asyncio.ensure_future(client.start_workflow(
             "DurableHandWorkflow",
             inp,
             id=f"chat-{uuid.uuid4()}",
             task_queue=durablehand_task_queue(),
             # A task nobody picks up must not wait forever.
             execution_timeout=timedelta(minutes=cfg.max_minutes + 10),
-        )
+        ))
+        try:
+            handle = await asyncio.shield(start)
+        except asyncio.CancelledError:
+            # The server may already have accepted the task: do not leave it running.
+            await (await start).cancel()
+            raise
         result_task: asyncio.Future = asyncio.ensure_future(handle.result())
         seen = 0
         finished = False

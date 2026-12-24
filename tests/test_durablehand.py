@@ -161,7 +161,7 @@ STOP_FAILS: list = []  # non-empty: removal cannot be confirmed
 async def fake_stop(_: str = "") -> None:
     if STOP_HANGS:
         HANGING.append(1)
-        await asyncio.sleep(60)
+        await asyncio.sleep(STOP_HANGS[0])
     STOPPED.append(1)
     if STOP_FAILS:
         from temporalio.exceptions import ApplicationError
@@ -808,7 +808,7 @@ async def test_cancel_during_a_command_ends_the_task(env, monkeypatch, command, 
     turns_left = 2 if stuck_removal else 1
     HANGING.clear()
     STOPPED.clear()
-    STOP_HANGS[:] = [1] if stuck_removal else []
+    STOP_HANGS[:] = [60] if stuck_removal else []
     q = f"dh-{uuid.uuid4()}"
     try:
         async with _worker(env, q):
@@ -829,3 +829,28 @@ async def test_cancel_during_a_command_ends_the_task(env, monkeypatch, command, 
     assert isinstance(err.value.cause, CancelledError)
     assert len(SCRIPT) == turns_left  # the model got no further turn
     assert STOPPED  # and the container was still removed
+
+
+async def test_cancel_during_the_final_removal_does_not_cancel_it(env):
+    SCRIPT[:] = [LLMTurnResult("all done", [], {}, "lmstudio")]
+    HANGING.clear()
+    STOPPED.clear()
+    STOP_HANGS[:] = [0.5]
+    q = f"dh-{uuid.uuid4()}"
+    try:
+        async with _worker(env, q):
+            handle = await env.client.start_workflow(
+                DurableHandWorkflow.run, DurableHandInput(task="t", model_id="boxed"),
+                id=f"wf-{uuid.uuid4()}", task_queue=q)
+            for _ in range(400):
+                if HANGING:
+                    break
+                await asyncio.sleep(0.05)
+            assert HANGING
+            await handle.cancel()
+            res = await asyncio.wait_for(handle.result(), 20)
+            history = [e async for e in handle.fetch_history_events()]
+    finally:
+        STOP_HANGS.clear()
+    assert res.status == "done" and STOPPED == [1]
+    assert not any(e.HasField("activity_task_cancel_requested_event_attributes") for e in history)
