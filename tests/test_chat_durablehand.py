@@ -196,3 +196,33 @@ async def test_unconfirmed_start_is_cancelled_by_id(tmp_path, user_cancels):
     with pytest.raises(asyncio.CancelledError if user_cancels else ConnectionError):
         await reader
     assert client.looked_up == [client.started[0][2]["id"]] and handle.cancelled
+
+
+@pytest.mark.parametrize("started", [True, False])
+async def test_a_second_cancel_does_not_stop_the_cancel_request(tmp_path, started):
+    handle = FakeHandle([{"total": 0, "lines": []}], None, hang=True)
+    responder, client = _responder(tmp_path, handle)
+    requesting = asyncio.Event()
+
+    async def slow_cancel():
+        requesting.set()
+        await asyncio.sleep(0.05)
+        handle.cancelled = True
+
+    async def lost_reply(*args, **kwargs):
+        raise ConnectionError("reply lost")
+
+    handle.cancel = slow_cancel
+    if not started:
+        client.start_workflow = lost_reply
+    reader = asyncio.ensure_future(_collect(responder, "long job"))
+    if started:
+        await asyncio.sleep(0.03)
+        reader.cancel()
+    await requesting.wait()
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    assert not handle.cancelled
+    await asyncio.sleep(0.1)
+    assert handle.cancelled

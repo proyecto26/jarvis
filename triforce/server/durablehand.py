@@ -137,17 +137,9 @@ class DurableHandResponder:
         ))
         try:
             handle = await asyncio.shield(start)
-        except asyncio.CancelledError:
-            # The server may already have accepted the task: do not leave it running.
-            try:
-                await start
-            except Exception as exc:  # noqa: BLE001 — accepted or not, cancel by id
-                logger.warning("chat task %s may not have started: %s", task_id, exc)
-            await _cancel_by_id(client, task_id)
-            raise
-        except Exception:
-            # The call failed, but the server may have accepted the task first.
-            await _cancel_by_id(client, task_id)
+        except (asyncio.CancelledError, Exception):
+            # Cancelled or failed, the server may already have accepted the task.
+            await _uninterrupted(_abandon(start, client, task_id))
             raise
         result_task: asyncio.Future = asyncio.ensure_future(handle.result())
         seen = 0
@@ -167,10 +159,7 @@ class DurableHandResponder:
         finally:
             if not finished:
                 result_task.cancel()
-                try:
-                    await handle.cancel()
-                except Exception as exc:  # noqa: BLE001 — already gone or unreachable
-                    logger.warning("could not cancel chat task %s: %s", handle.id, exc)
+                await _uninterrupted(_cancel(handle, task_id))
 
         lines, seen = await self._new_steps(handle, seen)
         if lines:
@@ -197,10 +186,29 @@ class DurableHandResponder:
         return (lines[-fresh:] if fresh else []), max(seen, total)
 
 
-async def _cancel_by_id(client: Any, task_id: str) -> None:
+_CANCELLING: set[asyncio.Future] = set()
+
+
+async def _uninterrupted(work: Any) -> None:
+    """Await ``work`` in its own task: a cancel of the caller does not stop it."""
+    job = asyncio.ensure_future(work)
+    _CANCELLING.add(job)  # the loop itself keeps only a weak reference
+    job.add_done_callback(_CANCELLING.discard)
+    await asyncio.shield(job)
+
+
+async def _abandon(start: asyncio.Future, client: Any, task_id: str) -> None:
     """Cancel a task whose start was not confirmed; it may not exist."""
     try:
-        await client.get_workflow_handle(task_id).cancel()
+        await start
+    except Exception as exc:  # noqa: BLE001 — accepted or not, cancel by id
+        logger.warning("chat task %s may not have started: %s", task_id, exc)
+    await _cancel(client.get_workflow_handle(task_id), task_id)
+
+
+async def _cancel(handle: Any, task_id: str) -> None:
+    try:
+        await handle.cancel()
     except Exception as exc:  # noqa: BLE001 — never started, already gone or unreachable
         logger.warning("could not cancel chat task %s: %s", task_id, exc)
 
