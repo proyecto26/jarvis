@@ -22,8 +22,8 @@ from triforce.durablehand.core import truncate_middle
 
 
 #: Providers whose adapter round-trips tool calls + tool results natively.
-#: Gemini/Ollama adapters flatten history to text today (see design §4).
-SUPPORTED_PROVIDERS = frozenset({"lmstudio"})
+#: The Gemini adapter flattens history to text today (see design §4).
+SUPPORTED_PROVIDERS = frozenset({"lmstudio", "ollama"})
 
 
 @dataclass

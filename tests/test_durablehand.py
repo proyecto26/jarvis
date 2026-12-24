@@ -95,6 +95,47 @@ def test_render_messages_native_vs_flat():
     assert native[3] == {"role": "tool", "tool_call_id": "c1", "content": "exit 0"}
     flat = render_messages("gemini", "sys", hist)
     assert "[tool calls] shell" in flat[2]["content"] and flat[3]["role"] == "user"
+    # Ollama's /api/chat takes the arguments as an object and names the tool
+    ollama = render_messages("ollama", "sys", hist)
+    assert ollama[2]["tool_calls"][0]["function"]["arguments"] == {"command": "ls"}
+    assert ollama[3]["role"] == "tool" and ollama[3]["tool_name"] == "shell"
+
+
+def test_ollama_round_trips_tool_calls(monkeypatch):
+    import httpx
+
+    from triforce.llm.providers.ollama import OllamaProvider
+
+    sent = {}
+
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": "", "tool_calls": [
+                        {"function": {"name": "shell", "arguments": {"command": "ls"}}},
+                        {"function": {"name": "memory", "arguments": '{"op": "set"}'}}]},
+                    "prompt_eval_count": 120, "eval_count": 8, "done_reason": "stop"}
+
+    def post(url, json, timeout):
+        sent.update(url=url, body=json, timeout=timeout)
+        return R()
+
+    monkeypatch.setattr(httpx, "post", post)
+    resp = OllamaProvider(host="http://ollama.test").generate(
+        "m", [{"role": "user", "content": "hi"}], [{"type": "function", "function": {}}],
+        {"max_tokens": 4096, "timeout_seconds": 300})
+    assert sent["url"].endswith("/api/chat") and sent["timeout"] == 300
+    assert sent["body"]["options"]["num_predict"] == 4096 and sent["body"]["tools"]
+    assert [c["args"] for c in resp.function_calls] == [{"command": "ls"}, {"op": "set"}]
+    assert resp.usage == {"input": 120, "output": 8, "cached": 0}
+
+
+def test_ollama_models_can_drive_the_loop():
+    from triforce.durablehand.activities import SUPPORTED_PROVIDERS
+
+    assert {"lmstudio", "ollama"} <= SUPPORTED_PROVIDERS and "gemini" not in SUPPORTED_PROVIDERS
 
 
 class TestGeminiErrors:

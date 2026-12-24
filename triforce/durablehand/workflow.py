@@ -162,7 +162,7 @@ class DurableHandWorkflow:
             return self._result(
                 "error",
                 f"provider {info.provider!r} cannot round-trip tool calls yet; "
-                "use an LM Studio model (see design §4)",
+                "use an LM Studio or Ollama model (see design §4)",
                 meter,
             )
         profile = profile_for(info.tags, inp.profile)

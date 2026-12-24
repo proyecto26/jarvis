@@ -7,13 +7,13 @@ router demotes this provider in the candidate ranking.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import time
 from typing import Any
 
 from triforce.llm.providers.base import Provider, ProviderResponse
+from triforce.llm.providers.lmstudio import _parse_args
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,8 @@ class OllamaProvider(Provider):
                 "top_p": params.get("top_p", 0.95),
             },
         }
+        if "max_tokens" in params:
+            body["options"]["num_predict"] = params["max_tokens"]
         if tools:
             body["tools"] = tools
 
@@ -87,24 +89,30 @@ class OllamaProvider(Provider):
             timeout=params.get("timeout_seconds", 60),
         )
         r.raise_for_status()
-        data = r.json()
+        return self.parse_response(r.json(), model_base_id)
 
+    def parse_response(self, data: dict, model_base_id: str) -> ProviderResponse:
+        """Parse an ``/api/chat`` response (separate for unit testing)."""
         message = data.get("message", {}) or {}
-        text = message.get("content", "") or ""
-
-        function_calls: list[dict] = []
-        for tc in message.get("tool_calls", []) or []:
-            function_calls.append(
-                {
-                    "name": tc.get("function", {}).get("name", ""),
-                    "args": tc.get("function", {}).get("arguments", {}),
-                }
-            )
-
+        function_calls = tuple(
+            {
+                "name": (tc.get("function") or {}).get("name", ""),
+                "args": _parse_args((tc.get("function") or {}).get("arguments")),
+            }
+            for tc in (message.get("tool_calls") or [])
+        )
+        usage: dict[str, int] = {}
+        if "prompt_eval_count" in data or "eval_count" in data:
+            usage = {
+                "input": int(data.get("prompt_eval_count", 0) or 0),
+                "output": int(data.get("eval_count", 0) or 0),
+                "cached": 0,
+            }
         return ProviderResponse(
-            text=text,
-            function_calls=tuple(function_calls),
+            text=message.get("content", "") or "",
+            function_calls=function_calls,
             raw={"ollama_done_reason": data.get("done_reason", "")},
             provider=self.name,
             model_id=model_base_id,
+            usage=usage,
         )

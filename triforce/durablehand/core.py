@@ -292,13 +292,15 @@ def render_messages(provider: str, system: str, history: list[dict]) -> list[dic
 
     History items: ``{"role": "user"|"assistant"|"tool", "content": str,
     "tool_calls": [{"id","name","args"}], "tool_call_id": str, "name": str}``.
-    OpenAI-compatible providers (lmstudio, ollama) get native tool messages;
-    others get tool traffic flattened into text so nothing is lost.
+    LM Studio and Ollama get native tool messages (Ollama takes the arguments
+    as an object and names the tool on its result); others get tool traffic
+    flattened into text so nothing is lost.
     """
     import json as _json
 
     msgs: list[dict] = [{"role": "system", "content": system}]
-    native = provider in ("lmstudio",)
+    native = provider in ("lmstudio", "ollama")
+    ollama = provider == "ollama"
     for h in history:
         role = h.get("role")
         if role == "assistant" and h.get("tool_calls"):
@@ -308,7 +310,8 @@ def render_messages(provider: str, system: str, history: list[dict]) -> list[dic
                     "content": h.get("content") or "",
                     "tool_calls": [
                         {"id": c["id"], "type": "function",
-                         "function": {"name": c["name"], "arguments": _json.dumps(c["args"])}}
+                         "function": {"name": c["name"],
+                                      "arguments": c["args"] if ollama else _json.dumps(c["args"])}}
                         for c in h["tool_calls"]
                     ],
                 })
@@ -319,8 +322,11 @@ def render_messages(provider: str, system: str, history: list[dict]) -> list[dic
                              "content": f"{text}\n[tool calls] {calls}".strip()})
         elif role == "tool":
             if native:
-                msgs.append({"role": "tool", "tool_call_id": h.get("tool_call_id", ""),
-                             "content": h.get("content", "")})
+                msg = {"role": "tool", "tool_call_id": h.get("tool_call_id", ""),
+                       "content": h.get("content", "")}
+                if ollama:
+                    msg["tool_name"] = h.get("name", "")
+                msgs.append(msg)
             else:
                 msgs.append({"role": "user",
                              "content": f"[tool result: {h.get('name', '')}]\n{h.get('content', '')}"})
