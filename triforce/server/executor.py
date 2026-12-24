@@ -270,7 +270,9 @@ class RealExecutorResponder:
     def _event_text(event) -> str:
         content = getattr(event, "content", None)
         parts = getattr(content, "parts", None) or []
-        return "".join(p.text for p in parts if getattr(p, "text", None))
+        # A reasoning model's thoughts are not part of its reply.
+        return "".join(p.text for p in parts
+                       if getattr(p, "text", None) and not getattr(p, "thought", False))
 
 
 # ---------------------------------------------------------------------------

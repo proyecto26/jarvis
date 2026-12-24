@@ -199,6 +199,16 @@ def test_the_chat_needs_no_gemini_key_when_the_executor_is_local(
     assert executor.executor_available() is available
 
 
+def test_the_chat_does_not_show_the_models_thoughts():
+    from google.genai import types
+
+    from triforce.server.executor import RealExecutorResponder
+
+    event = type("E", (), {"content": types.Content(role="model", parts=[
+        types.Part(text="The user wants a greeting.", thought=True), types.Part(text="Hello")])})
+    assert RealExecutorResponder._event_text(event) == "Hello"
+
+
 # -- a real ADK agent on a fake OpenAI-compatible server -----------------------
 
 
