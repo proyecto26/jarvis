@@ -1,12 +1,14 @@
 """DurableHand core + workflow (mocked activities, Temporal time-skipping env)."""
 
 import asyncio
+import dataclasses
 import os
 import uuid
 from datetime import timedelta
 
 import pytest
 
+from tests.integration import importorskip, required
 from triforce.durablehand.core import (
     MAX_MEMORY_NOTES,
     Budget,
@@ -121,7 +123,7 @@ class TestGeminiErrors:
 # Workflow with mocked activities
 # ---------------------------------------------------------------------------
 
-temporalio = pytest.importorskip("temporalio")
+temporalio = importorskip("temporalio")
 from temporalio import activity  # noqa: E402
 from temporalio.client import WorkflowFailureError  # noqa: E402,F401
 from temporalio.testing import WorkflowEnvironment  # noqa: E402
@@ -213,6 +215,8 @@ async def env():
     try:
         e = await WorkflowEnvironment.start_time_skipping()
     except Exception as exc:  # pragma: no cover — no test server available offline
+        if required():
+            raise
         pytest.skip(f"Temporal test server unavailable: {exc}")
     yield e
     await e.shutdown()
@@ -644,11 +648,24 @@ class TestSandbox:
             a.dh_assess_shell, a.ShellRequest("ls", str(tmp_path.parent), 5, boundary="docker:none"))
         assert d.verdict == "deny"
 
-    @pytest.mark.skipif(not _docker_ok(), reason="docker or the bash:3.2 image is missing")
+    @pytest.mark.skipif(not required() and not _docker_ok(),
+                        reason="docker or the bash:3.2 image is missing")
     @pytest.mark.asyncio
     async def test_real_container(self, monkeypatch, tmp_path):
         from temporalio.testing import ActivityEnvironment
         from triforce.durablehand import activities as a
+
+        assert _docker_ok(), "docker or the bash:3.2 image is missing"
+        # the container is named after the run: a unique one keeps two test runs
+        # on one Docker host apart
+        info = dataclasses.replace(ActivityEnvironment.default_info(),
+                                   workflow_id=f"test-{uuid.uuid4()}")
+        name = a.sandbox_name(info.workflow_id, info.workflow_run_id)
+
+        def activity_env():
+            env = ActivityEnvironment()
+            env.info = info
+            return env
 
         monkeypatch.setenv("DURABLEHAND_SANDBOX", "docker")
         monkeypatch.setenv("DURABLEHAND_SANDBOX_IMAGE", "bash:3.2")
@@ -658,7 +675,7 @@ class TestSandbox:
             monkeypatch.setenv("DURABLEHAND_SANDBOX_USER", "65534:65534")
             os.chown(tmp_path, 65534, 65534)
         (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
-        run = lambda c, t=60: ActivityEnvironment().run(  # noqa: E731
+        run = lambda c, t=60: activity_env().run(  # noqa: E731
             a.dh_run_shell, a.ShellRequest(c, str(tmp_path), t, boundary="docker:none"))
 
         r = await run("cat a.txt | wc -l && echo made > b.txt && pwd")
@@ -683,8 +700,6 @@ class TestSandbox:
             r = await run("cat /tmp/state 2>&1; echo alive")       # fresh container
             assert "kept" not in r.output and "alive" in r.output
             # a running container with another network is replaced, not reused
-            name = a.sandbox_name(*(getattr(ActivityEnvironment().info, k)
-                                    for k in ("workflow_id", "workflow_run_id")))
             await a._docker("rm", "-f", name)
             code, _ = await a._docker("run", "-d", "--rm", "--name", name, "--network",
                                       "bridge", "bash:3.2", "sleep", "60")
@@ -694,9 +709,9 @@ class TestSandbox:
             _, net = await a._docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", name)
             assert net == "none"
         finally:
-            await ActivityEnvironment().run(a.dh_sandbox_stop, "")
+            await activity_env().run(a.dh_sandbox_stop, "")
         import subprocess
-        left = subprocess.run(["docker", "ps", "-aq", "--filter", "name=durablehand-"],
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", f"name={name}"],
                               capture_output=True, text=True).stdout.strip()
         assert left == ""
 

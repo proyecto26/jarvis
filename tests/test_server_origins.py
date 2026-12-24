@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests.integration import importorskip
 from triforce.server.origins import allowed_origins, origin_allowed
 
 DH = {"DANTE_CHAT_BACKEND": "durablehand"}
@@ -34,8 +35,8 @@ def test_explicit_list_replaces_the_default():
 
 
 def test_websocket_handshake_enforces_it(monkeypatch):
-    pytest.importorskip("fastapi")
-    pytest.importorskip("httpx")
+    importorskip("fastapi")
+    importorskip("httpx")
     from fastapi.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
 
