@@ -29,8 +29,9 @@ def is_model_command(text: str) -> bool:
     return bool(words) and words[0].lower() == "/model"
 
 
-def model_command(text: str) -> str:
-    """The reply to a ``/model`` message. Blocking: it may probe the providers."""
+def model_command(text: str, *, simulated: bool = False) -> str:
+    """The reply to a ``/model`` message. Blocking: it may probe the providers.
+    ``simulated``: this connection is answered by the demo."""
     if not Config.router_enabled():
         return ("/model needs DANTE_ROUTER=on. With the router off, the DREAMER_MODEL, "
                 "JUDGE_MODEL, EXECUTOR_MODEL and ROOT_MODEL variables decide. "
@@ -59,8 +60,8 @@ def model_command(text: str) -> str:
             return USAGE
         return _list(router) if agent == "all" else _show(router, agent)
     if model_id.lower() == "default":
-        return USAGE if session else _clear(router, agents)
-    return _set(router, agents, model_id, session)
+        return USAGE if session else _clear(router, agents, simulated)
+    return _set(router, agents, model_id, session, simulated)
 
 
 # -- the forms ---------------------------------------------------------------
@@ -70,7 +71,7 @@ def _list(router) -> str:
     lines = [_line(router, agent) for agent in router.agents]
     lines.append(f"{CHAT_JUDGE}: {_chat_judge()} (read-only, set by DANTE_JUDGE_MODEL on the "
                  "Temporal worker)")
-    lines.extend(_litellm_note())
+    lines.extend(_litellm_note(router.agents))
     from triforce.server.durablehand import chat_backend_is_durablehand
 
     if chat_backend_is_durablehand():
@@ -85,10 +86,11 @@ def _show(router, agent: str) -> str:
     local_only = router.local_only(agent)
     ids = [m.id for m in get_registry().all_models() if m.is_local or not local_only]
     note = " (local only: it has no cloud model in agents.yaml)" if local_only else ""
-    return f"{_line(router, agent)}\n\nModels it may use{note}: {', '.join(ids)}"
+    return "\n".join([_line(router, agent), *_litellm_note([agent]), "",
+                      f"Models it may use{note}: {', '.join(ids)}"])
 
 
-def _set(router, agents: list[str], model_id: str, session: bool) -> str:
+def _set(router, agents: list[str], model_id: str, session: bool, simulated: bool) -> str:
     from triforce.llm import pins
     from triforce.llm.registry import get_registry
     from triforce.llm.router import provider_serves
@@ -112,12 +114,12 @@ def _set(router, agents: list[str], model_id: str, session: bool) -> str:
         lines.append(f"{_not_serving(model)} Until it does, an agent stays on its fallback.")
         lines.extend(_line(router, a) for a in agents)
     if model.is_local:
-        lines.extend(_litellm_note())
-    lines.append(_when(agents, session))
+        lines.extend(_litellm_note(agents))
+    lines.append(_when(agents, session, simulated))
     return "\n".join(lines)
 
 
-def _clear(router, agents: list[str]) -> str:
+def _clear(router, agents: list[str], simulated: bool) -> str:
     from triforce.llm import pins
 
     try:
@@ -125,7 +127,7 @@ def _clear(router, agents: list[str]) -> str:
     except OSError as exc:
         return f"The choice could not be removed ({type(exc).__name__}). Nothing was changed."
     return "\n".join(["Back to agents.yaml.", *(_line(router, a) for a in agents),
-                      _when(agents, False)])
+                      *_litellm_note(agents), _when(agents, False, simulated)])
 
 
 # -- wording -----------------------------------------------------------------
@@ -146,11 +148,11 @@ def _line(router, agent: str) -> str:
             f"({_SOURCES[source]}). {_not_serving(chosen)}")
 
 
-def _litellm_note() -> list[str]:
-    """ADK agents reach LM Studio through an optional package."""
+def _litellm_note(agents: list[str]) -> list[str]:
+    """The Executor reaches LM Studio through an optional package."""
     from triforce.llm.adk import INSTALL_LITELLM, have_litellm
 
-    if have_litellm():
+    if "executor" not in agents or have_litellm():
         return []
     return ["This server does not have litellm, so its Executor cannot use LM Studio models and "
             f"stays on its fallback; {INSTALL_LITELLM}."]
@@ -166,12 +168,20 @@ def _not_serving(model) -> str:
     return f"{_name(model)} does not answer or does not have {model.base_id}."
 
 
-def _when(agents: list[str], session: bool) -> str:
+def _when(agents: list[str], session: bool, simulated: bool) -> str:
     """Only the Executor runs in this server; the rest are read by other processes."""
+    from triforce.server.durablehand import chat_backend_is_durablehand
+
     others = [a for a in agents if a != "executor"]
     parts = []
     if "executor" in agents:
-        parts.append("The Executor uses it from your next message.")
+        if chat_backend_is_durablehand():
+            parts.append("This chat runs DurableHand tasks on DANTE_CHAT_MODEL, so it does not "
+                         "use this change.")
+        elif simulated:
+            parts.append("This connection is on the demo. Reload the page to try the Executor.")
+        else:
+            parts.append("The Executor uses it from your next message.")
     if others and session:
         parts.append(f"Not run by this chat server: {', '.join(others)}. A session choice does "
                      "not reach other processes; leave out --session to save it.")

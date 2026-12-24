@@ -80,8 +80,8 @@ def _stall_timeout_s() -> float:
         return 120.0
 
 
-async def _model_reply(text: str) -> AsyncIterator[str]:
-    yield await asyncio.to_thread(model_command, text)
+async def _model_reply(text: str, simulated: bool) -> AsyncIterator[str]:
+    yield await asyncio.to_thread(model_command, text, simulated=simulated)
 
 
 class Connection:
@@ -240,7 +240,7 @@ class Connection:
         exchange was terminated by an error frame.
         """
         if is_model_command(text):
-            stream = _model_reply(text)
+            stream = _model_reply(text, self._simulated)
         else:
             stream = self._responder.stream(text, cancel)
         cancel_waiter: asyncio.Future = asyncio.ensure_future(cancel.wait())

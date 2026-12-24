@@ -386,3 +386,21 @@ def test_without_litellm_the_fallback_is_announced_and_logged(monkeypatch, tmp_p
     log, = (tmp_path / "journal" / "llm-routing").glob("*.jsonl")
     last = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
     assert (last["reason"], last["model_id"]) == ("fallback", FLASH)
+
+
+@pytest.mark.parametrize("command", ["/model executor", "/model executor default",
+                                     "/model all default", f"/model executor {OTHER}", "/model"])
+def test_every_reply_about_the_executor_mentions_a_missing_litellm(monkeypatch, command):
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    assert "uv sync --extra lmstudio" in model_command(command)
+    assert "lmstudio" not in model_command("/model dreamer default")
+
+
+@pytest.mark.parametrize("command", [f"/model executor {OTHER}", "/model executor default"])
+def test_the_reply_promises_the_next_message_only_when_it_holds(monkeypatch, command):
+    assert "next message" in model_command(command)
+    demo = model_command(command, simulated=True)
+    assert "next message" not in demo and "Reload" in demo
+    monkeypatch.setenv("DANTE_CHAT_BACKEND", "durablehand")
+    task = model_command(command)
+    assert "next message" not in task and "DANTE_CHAT_MODEL" in task
