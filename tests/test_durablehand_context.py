@@ -17,7 +17,7 @@ from tests.test_durablehand import (
 )
 from triforce.durablehand import activities
 from triforce.durablehand.activities import LLMTurnRequest, LLMTurnResult, ModelInfo
-from triforce.durablehand.core import SentPrompt, context_cut, most_tokens, next_prompt
+from triforce.durablehand.core import Budget, SentPrompt, context_cut, most_tokens, next_prompt
 from triforce.durablehand.workflow import DurableHandInput, DurableHandWorkflow
 from triforce.llm.providers.lmstudio import LMStudioProvider
 
@@ -202,11 +202,12 @@ COUNTS: list = []  # the server's answers to requests that only count tokens
 PROBES: list = []
 LOADED: list = [None]  # what dh_resolve_model reports
 ASKED: list = []
+COST: list = [0.0]
 
 
 @activity.defn(name="dh_resolve_model")
 async def resolve(model_id: str) -> ModelInfo:
-    return ModelInfo(model_id, "lmstudio", ["tier:local"], 0.0, 128_000, True,
+    return ModelInfo(model_id, "lmstudio", ["tier:local"], COST[0], 128_000, True,
                      loaded_context=LOADED[0])
 
 
@@ -242,15 +243,17 @@ def counted(tokens, ctx=4096, **kw):
     return turn(used=tokens, out=1, ctx=ctx, **kw)
 
 
-async def run(env, *turns, loaded=4096, counts=()):
+async def run(env, *turns, loaded=4096, counts=(), budget=None):
     SCRIPT[:], LOADED[:], ASKED[:] = list(turns), [loaded], []
     COUNTS[:], PROBES[:] = list(counts), []
+    COST[:] = [0.001 if budget else 0.0]
     q = f"dh-{uuid.uuid4()}"
     async with Worker(env.client, task_queue=q, workflows=[DurableHandWorkflow],
                       activities=[resolve, llm, fake_assess, fake_shell, fake_verify,
                                   fake_stop]):
         return await env.client.execute_workflow(
-            DurableHandWorkflow.run, DurableHandInput(task="t", model_id="m"),
+            DurableHandWorkflow.run, DurableHandInput(task="t", model_id="m",
+                                                      budget=budget or Budget()),
             id=f"wf-{uuid.uuid4()}", task_queue=q)
 
 
@@ -344,3 +347,44 @@ async def test_unknown_size_behaves_as_before(env):
 async def test_unverified_command_is_still_reported(env):
     r = await run(env, turn(calls=[call("a", "shell", command="ls crash")], used=4000))
     assert r.status == "unknown_outcome" and "Context full" in r.answer
+
+
+async def test_a_count_without_usage_is_not_zero(env):
+    silent = LLMTurnResult("", [], {}, "lmstudio", loaded_context=4096)
+    r = await run(env, turn(calls=[big(6000)], used=2000), turn("never"), counts=[silent])
+    assert r.status == "context_full" and len(ASKED) == 1
+
+
+async def test_an_answer_from_a_smaller_instance_is_dropped(env, monkeypatch):
+    # Counted by the 8192 instance, answered by the 4096 one from a cut prompt that
+    # is still too long to look cut.
+    ran = []
+
+    @activity.defn(name="dh_run_shell")
+    async def shell(req):
+        ran.append(req["command"][:5])
+        return {"output": "ok", "exit_code": 0}
+
+    monkeypatch.setitem(globals(), "fake_shell", shell)
+    r = await run(env, turn(calls=[big(6000)], used=2022, ctx=8192),
+                  turn(calls=[call("x", "shell", command="ls after")], used=3700, ctx=4096),
+                  turn("never"), loaded=8192, counts=[counted(4400, ctx=8192)] * 2)
+    assert r.status == "context_full" and "loaded with 4096" in r.answer
+    assert len(ASKED) == 2 and ran == ["ls ab"]
+
+
+async def test_a_smaller_instance_that_fits_is_asked_again_only_if_needed(env):
+    r = await run(env, turn("fine", used=100, ctx=4096), loaded=8192)
+    assert r.status == "done" and len(ASKED) == 1
+
+
+async def test_a_count_that_uses_up_the_budget_stops_the_task(env):
+    r = await run(env, turn(calls=[big(3000)], used=2000), turn("never"),
+                  counts=[counted(800)], budget=Budget(max_usd=0.0025))
+    assert r.status == "budget" and len(ASKED) == 1
+    assert "total in 2800 " in r.meter_line
+
+
+async def test_stopping_after_a_count_reports_it(env):
+    r = await run(env, turn(calls=[big(6000)], used=1870), counts=[counted(2440)])
+    assert r.status == "context_full" and "total in 4310 " in r.meter_line

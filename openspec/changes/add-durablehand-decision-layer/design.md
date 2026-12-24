@@ -302,5 +302,7 @@ request option turns that off. A message that cannot be dropped returns 400.
 
 Limits: the count of the new text ignores how the chat template frames each
 message (8 tokens a message are added; the reply room absorbs the rest). The
-extra call counts towards token totals but not turns. A server that reports no
-usage leaves only check 2.
+extra call counts towards token totals and the budget, but not turns. Without a
+reported count the new text keeps its upper bound, so the task may stop early.
+If a smaller instance answers than the one checked, its answer is dropped and the
+turn is checked again for that size.

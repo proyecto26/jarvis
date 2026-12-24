@@ -224,11 +224,8 @@ class DurableHandWorkflow:
             else:
                 system = build_system_prompt(profile, self._notes, "sh, Linux",
                                              "/workspace", info.sandbox_network)
-            llm_timeout = 360.0
             messages = render_messages(info.provider, system, self._history)
-            left = self._remaining_s(meter, inp.budget)
-            if left is not None:
-                llm_timeout = max(5.0, min(llm_timeout, left))
+            need = 0
             if window:
                 base, added = next_prompt(sent, messages, tools)
                 need = base + most_tokens(added)
@@ -240,26 +237,41 @@ class DurableHandWorkflow:
                             LLMTurnRequest(info.model_id,
                                            [{"role": "user", "content": added}],
                                            max_tokens=1),
-                            start_to_close_timeout=timedelta(seconds=llm_timeout),
+                            start_to_close_timeout=self._llm_timeout(meter, inp.budget),
                             retry_policy=_LLM_RETRY,
                         )
-                        meter.spend(probe.usage)
-                        window = probe.loaded_context or window
-                        # Refused: the new text alone is longer than the window.
-                        need += (window if probe.overflow
-                                 else int(probe.usage.get("input") or 0))
+                        if not probe.overflow:  # a refused request used nothing
+                            meter.spend(probe.usage)
+                        self._meter_line = meter.status_line(workflow.now().timestamp(), window)
+                        # Another instance may answer next: keep the smaller size.
+                        window = min(window, probe.loaded_context or window)
+                        counted = int(probe.usage.get("input") or 0)
+                        if probe.overflow:  # the new text alone is longer than the window
+                            need += window
+                        else:  # no count reported: assume the most it can be
+                            need += counted or most_tokens(added)
+                        stop = self._admission(meter, inp.budget)
+                        if stop:
+                            return self._result("budget", f"Stopped: {stop}.", meter)
                     if need + reply_room(window) > window:
                         return self._context_full(
                             window, info, meter,
-                            f"the next prompt (at least {need} tokens) leaves no room "
+                            f"the next prompt (up to {need} tokens) leaves no room "
                             "for a reply")
             turn: LLMTurnResult = await workflow.execute_activity(
                 dh_llm_turn,
                 LLMTurnRequest(info.model_id, messages, tools),
-                start_to_close_timeout=timedelta(seconds=llm_timeout),
+                start_to_close_timeout=self._llm_timeout(meter, inp.budget),
                 retry_policy=_LLM_RETRY,
             )
             meter.record(turn.usage)
+            if (window and turn.loaded_context and not turn.overflow
+                    and turn.loaded_context < min(window, need)):
+                # A smaller instance answered than the one checked, so the prompt may
+                # have been cut. Drop the answer and check again for that size.
+                window = turn.loaded_context
+                self._meter_line = meter.status_line(workflow.now().timestamp(), window)
+                continue
             window = turn.loaded_context or window  # a failed lookup keeps the last
             # Provider call ids are untrusted (may repeat): the workflow owns ids.
             for c in turn.tool_calls:
@@ -347,6 +359,10 @@ class DurableHandWorkflow:
         if budget.max_minutes is None:
             return None
         return budget.max_minutes * 60 - (workflow.now().timestamp() - meter.started_at)
+
+    def _llm_timeout(self, meter: Meter, budget: Budget) -> timedelta:
+        left = self._remaining_s(meter, budget)
+        return timedelta(seconds=360.0 if left is None else max(5.0, min(360.0, left)))
 
     def _admission(self, meter: Meter, budget: Budget, before_action: bool = False) -> str | None:
         """Budget check before every model call and every action."""

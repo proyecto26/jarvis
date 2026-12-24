@@ -72,6 +72,8 @@ class Meter:
 
     def spend(self, usage: dict) -> Usage:
         """Count tokens of a request without making it a turn."""
+        if not usage:
+            self.usage_known = False
         u = Usage.from_dict(usage)
         self.total.input += u.input
         self.total.output += u.output
