@@ -107,7 +107,8 @@ connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
 With an LM Studio model the meter shows the context size the model is loaded
 with, and a task that no longer fits ends with `[context_full]` and how to raise
 it. LM Studio would otherwise drop the middle of the conversation and answer
-anyway. There is no history compaction.
+anyway. Near the limit, one extra one-token request counts the new text.
+There is no history compaction.
 
 ## Real Executor vs simulated
 

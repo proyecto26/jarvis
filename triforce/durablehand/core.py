@@ -67,11 +67,16 @@ class Meter:
         if not usage:
             self.usage_known = False
             return
+        u = self.spend(usage)
+        self.context_tokens = u.input + u.output
+
+    def spend(self, usage: dict) -> Usage:
+        """Count tokens of a request without making it a turn."""
         u = Usage.from_dict(usage)
         self.total.input += u.input
         self.total.output += u.output
         self.total.cached += u.cached
-        self.context_tokens = u.input + u.output
+        return u
 
     @property
     def usd(self) -> float:
@@ -111,10 +116,12 @@ class Meter:
 # 1-2; separator and space runs 20-60.
 # ---------------------------------------------------------------------------
 
-#: (plain, digit-heavy) chars per token. Stopping ahead leans low: ordinary output
-#: that fits is not refused, and what slips through is caught by ``context_cut``.
-EST_CHARS_PER_TOKEN = (5, 2)
-#: Detecting a cut: the sparsest real text, once long runs are collapsed.
+# No ratio is safe before a call (a lockfile is 2.5), so the text decides only
+# when it cannot matter: a token is at least one byte, and past that bound the
+# server counts the new text itself.
+
+#: (plain, digit-heavy) chars per token of the sparsest real text, once long runs
+#: are collapsed: a lower bound, for detecting a cut and crediting removed text.
 MAX_CHARS_PER_TOKEN = (8, 2.2)
 CUT_SLACK_TOKENS = 64
 MAX_REPLY_ROOM = 1024
@@ -137,18 +144,24 @@ def reply_room(window: int) -> int:
 def _delta(sent: SentPrompt, messages: list[dict],
            tools: list[dict]) -> tuple[list[str], str, int]:
     """(added texts, removed text, new messages) since ``sent``. History only grows;
-    the system message changes at its end, where the notes are."""
+    the system message changes in one stretch, where the notes are."""
     system = messages[0]["content"]
     keep = len(os.path.commonprefix([sent.system, system]))
+    old, now = sent.system[keep:], system[keep:]
+    tail = len(os.path.commonprefix([old[::-1], now[::-1]]))
     new = messages[1 + sent.messages:]
-    parts = [system[keep:]]
+    parts = [now[:len(now) - tail]]
     for m in new:
         parts.append(str(m.get("content") or ""))
         if m.get("tool_calls"):
             parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
     if not sent.tokens:
         parts.append(json.dumps(tools, ensure_ascii=False))
-    return parts, sent.system[keep:], len(new)
+    return parts, old[:len(old) - tail], len(new)
+
+
+def _bytes(text: str) -> int:
+    return len(text.encode("utf-8", "replace"))
 
 
 def _tokens(texts: Iterable[str], chars_per_token: tuple[float, float]) -> int:
@@ -161,24 +174,32 @@ def _tokens(texts: Iterable[str], chars_per_token: tuple[float, float]) -> int:
     return int(total)
 
 
-def tokens_needed(sent: SentPrompt, messages: list[dict], tools: list[dict]) -> int:
-    """Estimated prompt tokens of the next request (without room for the reply)."""
-    added, removed, _ = _delta(sent, messages, tools)
-    change = _tokens(added, EST_CHARS_PER_TOKEN) - _tokens([removed], EST_CHARS_PER_TOKEN)
-    return sent.tokens + max(0, change)
+def next_prompt(sent: SentPrompt, messages: list[dict],
+                tools: list[dict]) -> tuple[int, str]:
+    """(tokens the next prompt has besides its new text, that new text)."""
+    added, removed, new = _delta(sent, messages, tools)
+    # Removed text is credited with as few tokens as it can have had.
+    kept = sent.tokens - _tokens([removed], MAX_CHARS_PER_TOKEN)
+    return max(0, kept) + 8 * (new + 1), "\n".join(t for t in added if t)
+
+
+def most_tokens(text: str) -> int:
+    return _bytes(text)
 
 
 def context_cut(sent: SentPrompt, messages: list[dict], tools: list[dict],
                 window: int, reported: int) -> bool:
     """True when the server counted clearly fewer prompt tokens than were sent."""
     added, removed, new = _delta(sent, messages, tools)
-    # A token is at least one byte: below this bound everything must have fitted.
-    size = sum(len(t.encode("utf-8", "replace")) for t in added)
-    if sent.tokens + size + 8 * (new + 1) < window:
+    kept = sent.tokens - _bytes(removed)
+    # Fewer than what is still there from the last prompt: a cut, however little
+    # was added. ``sent.tokens`` may itself be low after an unseen cut.
+    if reported < kept - CUT_SLACK_TOKENS:
+        return True
+    # Below this bound everything must have fitted.
+    if sent.tokens + sum(map(_bytes, added)) + 8 * (new + 1) < window:
         return False
-    floor = (sent.tokens - len(removed.encode("utf-8", "replace"))
-             + _tokens(added, MAX_CHARS_PER_TOKEN))
-    return reported < floor - CUT_SLACK_TOKENS
+    return reported < kept + _tokens(added, MAX_CHARS_PER_TOKEN) - CUT_SLACK_TOKENS
 
 
 def context_full_message(window: int, model: str, why: str) -> str:

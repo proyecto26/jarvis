@@ -285,16 +285,22 @@ request option turns that off. A message that cannot be dropped returns 400.
 - Unknown size: nothing changes. Known size: it is used for the status line and
   for three checks that end the task with status `context_full` (or
   `unknown_outcome` while a command is unverified):
-  1. before a call: last prompt tokens + estimate of the new text + room for the
-     reply (an eighth of the window, at most 1024) exceeds the window;
+  1. before a call: the next prompt plus room for the reply (an eighth of the
+     window, at most 1024) exceeds the window;
   2. after a call: the server counted clearly fewer prompt tokens than were sent
      (tool calls of that answer are not run);
   3. the server refused the prompt, or stopped the reply with the window full.
-- The estimate is 5 chars per token (2 for digit-heavy text), with runs of a
-  repeated character collapsed. It leans low to avoid false stops; check 2 covers
-  what slips through, using 8 (2.2) chars per token as the sparsest real text.
+- A size once known is kept when a later lookup fails.
+- Check 1 assumes no chars-per-token ratio, since a lockfile (2.5) or base64 is
+  far denser than prose. It takes the last prompt's count and adds the new text
+  as one token per byte. When that could overflow, the new text alone is sent in
+  a request with `max_tokens=1` and the server's own count is used. That costs
+  one short extra call, only near the limit, and does not stop prompts that fit.
+  Removed notes are credited at 8 chars per token (2.2 digit-heavy).
+- Check 2 is the backstop: a count below what the last prompt still holds is a
+  cut; otherwise the new text is assumed to have 8 (2.2) chars per token.
 
-Limits: check 2 is a heuristic. A cut that keeps a large new result can go
-unseen when that result is much denser than estimated (non-Latin scripts, mixed
-text just under the digit-heavy mark). A single solid number on gpt-oss (3 chars
-per token) could be read as a cut when near the window.
+Limits: the count of the new text ignores how the chat template frames each
+message (8 tokens a message are added; the reply room absorbs the rest). The
+extra call counts towards token totals but not turns. A server that reports no
+usage leaves only check 2.

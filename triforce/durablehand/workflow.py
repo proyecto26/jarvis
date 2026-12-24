@@ -56,11 +56,12 @@ with workflow.unsafe.imports_passed_through():
         clamp_timeout,
         context_cut,
         context_full_message,
+        most_tokens,
+        next_prompt,
         profile_for,
         provider_tools,
         render_messages,
         reply_room,
-        tokens_needed,
         tool_specs,
     )
 
@@ -225,15 +226,33 @@ class DurableHandWorkflow:
                                              "/workspace", info.sandbox_network)
             llm_timeout = 360.0
             messages = render_messages(info.provider, system, self._history)
-            if window:
-                need = tokens_needed(sent, messages, tools)
-                if need + reply_room(window) > window:
-                    return self._context_full(
-                        window, info, meter,
-                        f"the next prompt (about {need} tokens) leaves no room for a reply")
             left = self._remaining_s(meter, inp.budget)
             if left is not None:
                 llm_timeout = max(5.0, min(llm_timeout, left))
+            if window:
+                base, added = next_prompt(sent, messages, tools)
+                need = base + most_tokens(added)
+                if need + reply_room(window) > window:  # may not fit: count it
+                    need = base
+                    if base + reply_room(window) <= window:
+                        probe: LLMTurnResult = await workflow.execute_activity(
+                            dh_llm_turn,
+                            LLMTurnRequest(info.model_id,
+                                           [{"role": "user", "content": added}],
+                                           max_tokens=1),
+                            start_to_close_timeout=timedelta(seconds=llm_timeout),
+                            retry_policy=_LLM_RETRY,
+                        )
+                        meter.spend(probe.usage)
+                        window = probe.loaded_context or window
+                        # Refused: the new text alone is longer than the window.
+                        need += (window if probe.overflow
+                                 else int(probe.usage.get("input") or 0))
+                    if need + reply_room(window) > window:
+                        return self._context_full(
+                            window, info, meter,
+                            f"the next prompt (at least {need} tokens) leaves no room "
+                            "for a reply")
             turn: LLMTurnResult = await workflow.execute_activity(
                 dh_llm_turn,
                 LLMTurnRequest(info.model_id, messages, tools),
@@ -241,7 +260,7 @@ class DurableHandWorkflow:
                 retry_policy=_LLM_RETRY,
             )
             meter.record(turn.usage)
-            window = turn.loaded_context
+            window = turn.loaded_context or window  # a failed lookup keeps the last
             # Provider call ids are untrusted (may repeat): the workflow owns ids.
             for c in turn.tool_calls:
                 self._call_seq += 1

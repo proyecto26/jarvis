@@ -17,7 +17,7 @@ from tests.test_durablehand import (
 )
 from triforce.durablehand import activities
 from triforce.durablehand.activities import LLMTurnRequest, LLMTurnResult, ModelInfo
-from triforce.durablehand.core import SentPrompt, context_cut, tokens_needed
+from triforce.durablehand.core import SentPrompt, context_cut, most_tokens, next_prompt
 from triforce.durablehand.workflow import DurableHandInput, DurableHandWorkflow
 from triforce.llm.providers.lmstudio import LMStudioProvider
 
@@ -136,30 +136,32 @@ def _msgs(*contents, system="sys"):
         {"role": "user", "content": c} for c in contents]
 
 
-class TestEstimate:
-    def test_adds_only_what_is_new(self):
+class TestNextPrompt:
+    def test_counts_only_what_is_new(self):
         sent = SentPrompt("sys", 1, 1000)
-        assert tokens_needed(sent, _msgs("x" * 9000, "word " * 1000), []) == 2000
+        base, added = next_prompt(sent, _msgs("x" * 9000, "new"), [])
+        assert (base, added) == (1016, "new")
 
-    def test_margin_leans_low(self):
-        # 5 chars per token: code and prose measure 3 to 5, so output that in fact
-        # fits is not refused. Denser text is left to the cut detector.
-        sent = SentPrompt("sys", 0, 3000)
-        assert tokens_needed(sent, _msgs("abcd " * 700), []) == 3700
+    def test_no_ratio_bounds_the_new_text(self):
+        # A token is at least one byte, whatever the text is.
+        assert most_tokens("abc " * 100) == 400
+        assert most_tokens("\u00e9" * 10) == 20
 
-    def test_digit_heavy_text_counts_as_dense(self):
-        sent = SentPrompt("sys", 0, 100)
-        assert tokens_needed(sent, _msgs("1234 " * 800), []) == 2100
+    def test_a_note_changed_in_the_middle_is_only_that_change(self):
+        sent = SentPrompt("head old tail", 0, 100)
+        _, added = next_prompt(sent, _msgs(system="head new tail"), [])
+        assert added == "new"
+
+    def test_deleted_note_is_credited(self):
+        sent = SentPrompt("base\n" + "note " * 790, 0, 3650)
+        base, added = next_prompt(sent, _msgs("ok", system="base\n"), [])
+        assert base == 3650 - 3950 // 8 + 16 and added == "ok"
 
     def test_cut_that_kept_a_dense_result(self):
         # Measured: 2022 tokens sent before, about 4400 now, 2895 read.
         sent = SentPrompt("sys", 0, 2022)
         assert context_cut(sent, _msgs("4821907 " * 300), [], 4096, 2895)
         assert not context_cut(sent, _msgs("4821907 " * 150), [], 4096, 3200)
-
-    def test_long_runs_are_nearly_free(self):
-        sent = SentPrompt("sys", 0, 100)
-        assert tokens_needed(sent, _msgs("=" * 40_000 + " " * 40_000), []) < 110
 
     def test_a_fall_in_prompt_tokens_is_a_cut(self):
         sent = SentPrompt("sys", 1, 3375)
@@ -171,6 +173,12 @@ class TestEstimate:
         sent = SentPrompt("sys", 0, 600)
         msgs = _msgs("word " * 4000)
         assert context_cut(sent, msgs, [], 4096, 900)
+
+    def test_a_fall_after_an_unseen_cut_is_a_cut(self):
+        # The last count (3301) was itself cut; a few bytes more, far fewer read.
+        sent = SentPrompt("sys", 1, 3301)
+        assert context_cut(sent, _msgs("a", "exit 0"), [], 4096, 802)
+        assert not context_cut(sent, _msgs("a", "exit 0"), [], 4096, 3310)
 
     def test_first_prompt(self):
         assert context_cut(SentPrompt(), _msgs("word " * 4000), [], 4096, 1700)
@@ -190,6 +198,8 @@ class TestEstimate:
 # -- workflow -----------------------------------------------------------------
 
 SCRIPT: list = []
+COUNTS: list = []  # the server's answers to requests that only count tokens
+PROBES: list = []
 LOADED: list = [None]  # what dh_resolve_model reports
 ASKED: list = []
 
@@ -202,6 +212,9 @@ async def resolve(model_id: str) -> ModelInfo:
 
 @activity.defn(name="dh_llm_turn")
 async def llm(req: LLMTurnRequest) -> LLMTurnResult:
+    if req.max_tokens == 1:
+        PROBES.append(req.messages[0]["content"])
+        return COUNTS.pop(0)
     ASKED.append(1)
     return SCRIPT.pop(0)
 
@@ -225,8 +238,13 @@ async def env():
     await e.shutdown()
 
 
-async def run(env, *turns, loaded=4096):
+def counted(tokens, ctx=4096, **kw):
+    return turn(used=tokens, out=1, ctx=ctx, **kw)
+
+
+async def run(env, *turns, loaded=4096, counts=()):
     SCRIPT[:], LOADED[:], ASKED[:] = list(turns), [loaded], []
+    COUNTS[:], PROBES[:] = list(counts), []
     q = f"dh-{uuid.uuid4()}"
     async with Worker(env.client, task_queue=q, workflows=[DurableHandWorkflow],
                       activities=[resolve, llm, fake_assess, fake_shell, fake_verify,
@@ -244,28 +262,64 @@ async def test_status_line_shows_the_loaded_size(env, loaded):
 
 
 async def test_stops_before_a_prompt_that_cannot_fit(env):
-    r = await run(env, turn(calls=[big(3000)], used=3000), turn("never"))
+    # 6000 chars at 2.46 per token: any chars-per-token guess lets this through.
+    r = await run(env, turn(calls=[big(6000)], used=1870), turn("never"),
+                  counts=[counted(2440)])
     assert r.status == "context_full" and len(ASKED) == 1
     assert "4096 tokens" in r.answer and "--context-length" in r.answer
+    assert "ab ab" in PROBES[0]
 
 
 async def test_a_prompt_that_fits_is_not_stopped(env):
-    r = await run(env, turn(calls=[big(3000)], used=2000), turn("fine", used=2800))
-    assert (r.status, r.answer) == ("done", "fine")
+    r = await run(env, turn(calls=[big(3000)], used=2000), turn("fine", used=2800),
+                  counts=[counted(800)])
+    assert (r.status, r.answer) == ("done", "fine") and len(PROBES) == 1
+    assert "total in 5600 " in r.meter_line and r.turns == 2  # counted, not a turn
+
+
+async def test_nothing_is_counted_far_from_the_limit(env):
+    r = await run(env, turn(calls=[big(600)], used=900), turn("fine", used=1200))
+    assert r.status == "done" and not PROBES
+
+
+async def test_new_text_longer_than_the_window_ends_the_task(env):
+    r = await run(env, turn(calls=[big(9000)], used=1000),
+                  counts=[counted(0, overflow=True)])
+    assert r.status == "context_full" and len(ASKED) == 1
 
 
 async def test_oversized_first_prompt_is_not_sent(env):
-    SCRIPT[:] = []
-    r = await run(env, loaded=256)
+    r = await run(env, loaded=256, counts=[counted(900, ctx=256)])
     assert r.status == "context_full" and not ASKED
+
+
+async def test_deleting_a_note_frees_room(env):
+    save = call("a", "memory", op="set", key="n", text="note " * 790)
+    drop = call("b", "memory", op="delete", key="n")
+    r = await run(env, turn(calls=[save], used=900), turn(calls=[drop], used=3600),
+                  turn("fine", used=2900), counts=[counted(1500), counted(30)])
+    assert (r.status, r.answer) == ("done", "fine")
+
+
+async def test_a_failed_size_lookup_does_not_turn_the_check_off(env):
+    from tests.test_durablehand import RAN
+
+    RAN.clear()
+    r = await run(env, turn(calls=[big(600)], used=2900),
+                  turn(calls=[call("x", "shell", command="ls after-cut")], used=1200,
+                       ctx=None),
+                  counts=[counted(300)])
+    assert r.status == "context_full" and "4096 tokens" in r.answer
+    assert not any("after-cut" in c for c in RAN)
 
 
 async def test_cut_answer_is_not_acted_on(env):
     from tests.test_durablehand import RAN
 
     RAN.clear()
-    r = await run(env, turn(calls=[big(1500)], used=2900, out=10),
-                  turn(calls=[call("x", "shell", command="ls after-cut")], used=1700))
+    r = await run(env, turn(calls=[big(600)], used=2900, out=10),
+                  turn(calls=[call("x", "shell", command="ls after-cut")], used=1700),
+                  counts=[counted(300)])
     assert r.status == "context_full" and "4096 tokens" in r.answer
     assert not any("after-cut" in c for c in RAN)
 
