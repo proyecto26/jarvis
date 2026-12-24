@@ -3,8 +3,8 @@
 Run:  python -m triforce.server.selftest
 
 Uses fastapi's TestClient when available; exits 0 with a skip message
-otherwise. Lives here (not in tests/) because tests/ is owned by another
-workflow. Forces the simulated Executor — the demo path is the acceptance
+otherwise (exit 1 with DANTE_REQUIRE_INTEGRATION=1). Lives here (not in
+tests/) because tests/ is owned by another workflow. Forces the simulated Executor — the demo path is the acceptance
 path — and shrinks demo delays so the whole suite runs in seconds.
 """
 
@@ -209,7 +209,10 @@ def main() -> int:
 
     try:
         from fastapi.testclient import TestClient
-    except ImportError:
+    except ImportError as exc:
+        if os.environ.get("DANTE_REQUIRE_INTEGRATION") == "1":
+            print(f"FAIL: DANTE_REQUIRE_INTEGRATION=1 but the server checks cannot run: {exc}")
+            return 1
         print(
             "SKIP: fastapi (or its TestClient dependency httpx) is not installed.\n"
             '      pip install fastapi "uvicorn[standard]" websockets httpx\n'

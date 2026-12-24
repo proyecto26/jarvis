@@ -32,7 +32,7 @@ from triforce.durablehand.judge import (
 
 
 #: Providers whose adapter round-trips tool calls + tool results natively.
-#: Gemini/Ollama adapters flatten history to text today (see design §4).
+#: The Gemini adapter flattens history to text today (see design §4).
 SUPPORTED_PROVIDERS = frozenset({"lmstudio"})
 
 

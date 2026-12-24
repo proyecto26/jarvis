@@ -44,7 +44,7 @@ class Model:
     """
 
     id: str
-    provider: str  # matches a Provider implementation name (e.g. "gemini", "ollama")
+    provider: str  # matches a Provider implementation name (e.g. "gemini", "lmstudio")
     base_id: str  # provider-specific model identifier (e.g. "gemini-3.5-flash")
     capabilities: frozenset[str] = field(default_factory=frozenset)
     context_window: int = 8_000
