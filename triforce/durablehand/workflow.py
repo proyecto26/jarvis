@@ -87,6 +87,9 @@ class DurableHandResult:
 _LLM_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
 _ONCE = RetryPolicy(maximum_attempts=1)
 _PROGRESS_KEEP = 200
+#: The final removal outlasts a cancel, so its wait for a free worker slot needs an
+#: end too. Past it, the container's own lifetime cleans up.
+_FINAL_REMOVAL_DEADLINE = timedelta(minutes=10)
 
 
 @workflow.defn
@@ -179,6 +182,7 @@ class DurableHandWorkflow:
             # A cancel that arrives now must not cancel the removal.
             stop = asyncio.ensure_future(workflow.execute_activity(
                 dh_sandbox_stop, "", start_to_close_timeout=timedelta(seconds=90),
+                schedule_to_close_timeout=_FINAL_REMOVAL_DEADLINE,
                 retry_policy=RetryPolicy(maximum_attempts=2),
             ))
             while not stop.done():

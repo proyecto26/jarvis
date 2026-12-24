@@ -3,6 +3,7 @@
 import asyncio
 import os
 import uuid
+from datetime import timedelta
 
 import pytest
 
@@ -854,3 +855,36 @@ async def test_cancel_during_the_final_removal_does_not_cancel_it(env):
         STOP_HANGS.clear()
     assert res.status == "done" and STOPPED == [1]
     assert not any(e.HasField("activity_task_cancel_requested_event_attributes") for e in history)
+
+
+async def test_removal_queued_behind_a_command_has_a_deadline(env):
+    """The cancelled command keeps the only worker slot, so the removal stays queued."""
+    SCRIPT[:] = [LLMTurnResult("", [call("c1", "shell", command="hang")], {}, "lmstudio")]
+    HANGING.clear()
+    STOPPED.clear()
+    q = f"dh-{uuid.uuid4()}"
+    async with Worker(env.client, task_queue=q, workflows=[DurableHandWorkflow],
+                      activities=[fake_resolve, fake_llm, fake_assess, fake_shell, fake_stop],
+                      max_concurrent_activities=1):
+        handle = await env.client.start_workflow(
+            DurableHandWorkflow.run, DurableHandInput(task="t", model_id="boxed"),
+            id=f"wf-{uuid.uuid4()}", task_queue=q)
+        for _ in range(400):
+            if HANGING:
+                break
+            await asyncio.sleep(0.05)
+        assert HANGING
+        await handle.cancel()
+        removal = None
+        for _ in range(200):
+            events = [e async for e in handle.fetch_history_events()]
+            removal = next((e for e in events if e.activity_task_scheduled_event_attributes
+                            .activity_type.name == "dh_sandbox_stop"), None)
+            if removal:
+                break
+            await asyncio.sleep(0.05)
+        assert removal and STOPPED == []  # queued behind the command, not running
+        limit = removal.activity_task_scheduled_event_attributes.schedule_to_close_timeout
+        # Without a limit the server records 0 or the run's own (unlimited) timeout.
+        assert limit.ToTimedelta() == timedelta(minutes=10)
+        await handle.terminate()

@@ -126,10 +126,11 @@ class DurableHandResponder:
             require_sandbox=True,
         )
         client = await self._client_factory()
+        task_id = f"chat-{uuid.uuid4()}"
         start = asyncio.ensure_future(client.start_workflow(
             "DurableHandWorkflow",
             inp,
-            id=f"chat-{uuid.uuid4()}",
+            id=task_id,
             task_queue=durablehand_task_queue(),
             # A task nobody picks up must not wait forever.
             execution_timeout=timedelta(minutes=cfg.max_minutes + 10),
@@ -138,7 +139,15 @@ class DurableHandResponder:
             handle = await asyncio.shield(start)
         except asyncio.CancelledError:
             # The server may already have accepted the task: do not leave it running.
-            await (await start).cancel()
+            try:
+                await start
+            except Exception as exc:  # noqa: BLE001 — accepted or not, cancel by id
+                logger.warning("chat task %s may not have started: %s", task_id, exc)
+            await _cancel_by_id(client, task_id)
+            raise
+        except Exception:
+            # The call failed, but the server may have accepted the task first.
+            await _cancel_by_id(client, task_id)
             raise
         result_task: asyncio.Future = asyncio.ensure_future(handle.result())
         seen = 0
@@ -186,6 +195,14 @@ class DurableHandResponder:
         lines = list(_field(snap, "lines") or [])
         fresh = max(0, min(total - seen, len(lines)))
         return (lines[-fresh:] if fresh else []), max(seen, total)
+
+
+async def _cancel_by_id(client: Any, task_id: str) -> None:
+    """Cancel a task whose start was not confirmed; it may not exist."""
+    try:
+        await client.get_workflow_handle(task_id).cancel()
+    except Exception as exc:  # noqa: BLE001 — never started, already gone or unreachable
+        logger.warning("could not cancel chat task %s: %s", task_id, exc)
 
 
 def _field(obj: Any, name: str) -> Any:

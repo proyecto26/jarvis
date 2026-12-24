@@ -266,3 +266,8 @@ Upgrade and rollback: a worker on older code ignores the field and is not
 protected. Stop new submissions, cancel or finish running tasks, stop every
 worker on the queue and remove `durablehand-*` containers. Then start all
 workers on one version with the same settings.
+
+Cancelling: the final container removal outlasts a cancel but gives up after 10
+minutes, counting the wait for a free worker slot. Past that, the container's own
+4 hour lifetime ends it. A chat task whose start was never confirmed is cancelled
+by its id, because the server may have accepted it.

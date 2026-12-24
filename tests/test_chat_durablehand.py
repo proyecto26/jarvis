@@ -44,6 +44,11 @@ class FakeClient:
     def __init__(self, handle):
         self.handle = handle
         self.started = []
+        self.looked_up = []
+
+    def get_workflow_handle(self, workflow_id):
+        self.looked_up.append(workflow_id)
+        return self.handle
 
     async def start_workflow(self, workflow, inp, **kwargs):
         self.started.append((workflow, inp, kwargs))
@@ -167,3 +172,27 @@ async def test_cancel_while_the_task_is_being_accepted(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await reader
     assert client.started and handle.cancelled
+
+
+@pytest.mark.parametrize("user_cancels", [True, False])
+async def test_unconfirmed_start_is_cancelled_by_id(tmp_path, user_cancels):
+    """The server accepted the task, but every reply to the start call was lost."""
+    handle = FakeHandle([{"total": 0, "lines": []}], None, hang=True)
+    responder, client = _responder(tmp_path, handle)
+    accepting = asyncio.Event()
+    start = client.start_workflow
+
+    async def lost_reply(*args, **kwargs):
+        await start(*args, **kwargs)
+        accepting.set()
+        await asyncio.sleep(0.05)
+        raise ConnectionError("reply lost")
+
+    client.start_workflow = lost_reply
+    reader = asyncio.ensure_future(_collect(responder, "long job"))
+    await accepting.wait()
+    if user_cancels:
+        reader.cancel()
+    with pytest.raises(asyncio.CancelledError if user_cancels else ConnectionError):
+        await reader
+    assert client.looked_up == [client.started[0][2]["id"]] and handle.cancelled
