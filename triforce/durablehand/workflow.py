@@ -260,7 +260,8 @@ class DurableHandWorkflow:
                             "for a reply")
             turn: LLMTurnResult = await workflow.execute_activity(
                 dh_llm_turn,
-                LLMTurnRequest(info.model_id, messages, tools),
+                LLMTurnRequest(info.model_id, messages, tools,
+                               size_known=bool(window)),
                 start_to_close_timeout=self._llm_timeout(meter, inp.budget),
                 retry_policy=_LLM_RETRY,
             )
@@ -272,7 +273,8 @@ class DurableHandWorkflow:
                 window = turn.loaded_context
                 self._meter_line = meter.status_line(workflow.now().timestamp(), window)
                 continue
-            window = turn.loaded_context or window  # a failed lookup keeps the last
+            confirmed = turn.loaded_context or not window
+            window = turn.loaded_context or window
             # Provider call ids are untrusted (may repeat): the workflow owns ids.
             for c in turn.tool_calls:
                 self._call_seq += 1
@@ -298,6 +300,13 @@ class DurableHandWorkflow:
                     why = "the reply was stopped because the context filled up"
                 if why:
                     return self._context_full(window, info, meter, why)
+                if not confirmed:
+                    # The model may have been reloaded smaller and the prompt cut.
+                    return self._stopped("error", "Stopped: the model server no longer "
+                                         "reports the loaded context size, so the last "
+                                         "answer could not be checked and was not acted "
+                                         "on. Check LM Studio, then run the task again.",
+                                         meter)
             if used:
                 sent = SentPrompt(system, len(messages) - 1, used)
 
@@ -507,11 +516,14 @@ class DurableHandWorkflow:
 
     def _context_full(self, window: int, info: ModelInfo, meter: Meter,
                       why: str) -> DurableHandResult:
-        answer = context_full_message(window, info.base_id or info.model_id, why)
+        return self._stopped("context_full", context_full_message(
+            window, info.base_id or info.model_id, why), meter)
+
+    def _stopped(self, status: str, answer: str, meter: Meter) -> DurableHandResult:
         if self._needs_inspection:
             return self._result("unknown_outcome", "A command's outcome is unknown and was "
                                 f"never verified. {answer}", meter)
-        return self._result("context_full", answer, meter)
+        return self._result(status, answer, meter)
 
     def _result(self, status: str, answer: str, meter: Meter) -> DurableHandResult:
         return DurableHandResult(status, answer, meter.turns, round(meter.usd, 6),

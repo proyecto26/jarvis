@@ -304,7 +304,7 @@ async def test_deleting_a_note_frees_room(env):
     assert (r.status, r.answer) == ("done", "fine")
 
 
-async def test_a_failed_size_lookup_does_not_turn_the_check_off(env):
+async def test_a_cut_shows_even_when_the_size_lookup_fails(env):
     from tests.test_durablehand import RAN
 
     RAN.clear()
@@ -390,3 +390,26 @@ async def test_a_count_that_uses_up_the_budget_stops_the_task(env):
 async def test_stopping_after_a_count_reports_it(env):
     r = await run(env, turn(calls=[big(6000)], used=1870), counts=[counted(2440)])
     assert r.status == "context_full" and "total in 4310 " in r.meter_line
+
+
+async def test_an_answer_of_unconfirmed_size_is_not_acted_on(env):
+    from tests.test_durablehand import RAN
+
+    # Dense text under the byte bound: nothing was counted and no cut shows.
+    RAN.clear()
+    r = await run(env, turn(calls=[big(2400)], used=1700, ctx=8192),
+                  turn(calls=[call("x", "shell", command="ls after-cut")], used=3700,
+                       ctx=None), turn("never", ctx=8192), loaded=8192)
+    assert r.status == "error" and "loaded context size" in r.answer and not PROBES
+    assert not any("after-cut" in c for c in RAN)
+
+
+@pytest.mark.parametrize("known,size", [(True, 4096), (False, None)])
+async def test_a_known_size_is_looked_up_again(monkeypatch, known, size):
+    fake = FakeProvider()
+    answers = [None, 4096]
+    fake.loaded_context = lambda model: answers.pop(0)
+    _use(monkeypatch, fake)
+    turn = await activities.dh_llm_turn(
+        LLMTurnRequest("lms-nemotron-3-nano-4b", [], size_known=known))
+    assert turn.loaded_context == size

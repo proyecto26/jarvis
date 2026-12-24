@@ -48,6 +48,8 @@ class LLMTurnRequest:
     tools: list[dict] = field(default_factory=list)
     temperature: float = 0.2
     max_tokens: int = 4096
+    #: The loaded size is known, so the lookup after this turn must not fail easily.
+    size_known: bool = False
 
 
 @dataclass
@@ -290,11 +292,15 @@ async def dh_resolve_model(model_id: str) -> ModelInfo:
                      m.base_id)
 
 
-async def _loaded_context(provider: Any, served_model: str) -> int | None:
+async def _loaded_context(provider: Any, served_model: str, tries: int = 1) -> int | None:
     lookup = getattr(provider, "loaded_context", None)
     if lookup is None or not served_model:
         return None
-    return await asyncio.to_thread(lookup, served_model)
+    for left in reversed(range(tries)):
+        size = await asyncio.to_thread(lookup, served_model)
+        if size or not left:
+            return size
+        await asyncio.sleep(1)
 
 
 #: What LM Studio (llama.cpp) says when even a cut prompt does not fit.
@@ -343,7 +349,8 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
     return LLMTurnResult(
         text=resp.text, tool_calls=calls, usage=dict(resp.usage), provider=model.provider,
         # Only the instance named in the response: the same model may be loaded twice.
-        loaded_context=await _loaded_context(provider, raw.get("served_model", "")),
+        loaded_context=await _loaded_context(provider, raw.get("served_model", ""),
+                                             3 if req.size_known else 1),
         finish_reason=raw.get("finish_reason", ""),
     )
 

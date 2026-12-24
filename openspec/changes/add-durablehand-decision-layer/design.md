@@ -290,7 +290,8 @@ request option turns that off. A message that cannot be dropped returns 400.
   2. after a call: the server counted clearly fewer prompt tokens than were sent
      (tool calls of that answer are not run);
   3. the server refused the prompt, or stopped the reply with the window full.
-- A size once known is kept when a later lookup fails.
+- Once the size is known, an answer is used only if the size is confirmed after
+  it. The lookup is tried three times; then the task ends with status `error`.
 - Check 1 assumes no chars-per-token ratio, since a lockfile (2.5) or base64 is
   far denser than prose. It takes the last prompt's count and adds the new text
   as one token per byte. When that could overflow, the new text alone is sent in
