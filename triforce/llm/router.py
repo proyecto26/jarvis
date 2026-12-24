@@ -141,6 +141,14 @@ class Router:
         log_decision(request, decision, reason=why)
         return decision
 
+    def record(self, agent: str, model: Model, why: str) -> None:
+        """Log that ``agent`` keeps ``model`` for a new reason, without a probe."""
+        request = RouteRequest(agent=agent)
+        log_decision(request, RouteDecision(
+            request_signature=_signature(request), model=model, provider_name=model.provider,
+            reasoning=(f"kept {model.id} ({why})",), candidates_considered=(model.id,)),
+            reason=why)
+
     def _model(self, model_id: str) -> Model:
         model = self._registry.get(model_id)
         if model is None:

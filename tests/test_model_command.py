@@ -246,7 +246,7 @@ def responder(monkeypatch):
 
 
 def _model(r):
-    r._refresh_model()
+    asyncio.run(r._follow_model())
     model = r._agent.model
     return model if isinstance(model, str) else model.model
 
@@ -278,7 +278,7 @@ def test_router_off_leaves_the_executor_alone(responder, monkeypatch):
     monkeypatch.setattr(Config, "DANTE_ROUTER", "off")
     r = responder()
     before = r._agent.model
-    r._refresh_model()
+    asyncio.run(r._follow_model())
     assert r._agent.model is before
 
 
@@ -304,3 +304,52 @@ def test_the_command_is_answered_by_the_server(monkeypatch):
             text += frame.get("delta", "") or frame.get("text", "")
     assert OTHER in text and _route() == OTHER
     assert module.model_command("/model executor default")
+
+
+def test_a_cancelled_message_cannot_switch_the_model_of_the_next_one(responder, monkeypatch):
+    """Cancelling does not stop the thread that was resolving the model."""
+    import threading
+
+    from triforce.llm import adk
+
+    r = responder()
+    asyncio.run(r._follow_model())
+    release, started, finished = threading.Event(), threading.Event(), threading.Event()
+    real = adk.agent_model
+
+    def slow(agent):
+        result = real(agent)
+        started.set()
+        release.wait(5)
+        finished.set()
+        return result
+
+    async def scenario():
+        model_command(f"/model executor {EDGE}")
+        monkeypatch.setattr(adk, "agent_model", slow)
+        cancelled = asyncio.create_task(r._follow_model())
+        await asyncio.to_thread(started.wait, 5)
+        cancelled.cancel()
+        await asyncio.wait({cancelled})
+        monkeypatch.setattr(adk, "agent_model", real)
+        model_command(f"/model executor {OTHER}")
+        await r._follow_model()
+        release.set()
+        await asyncio.to_thread(finished.wait, 5)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert r._agent.model.model == "openai/openai/gpt-oss-20b"
+
+
+def test_choosing_the_model_in_use_is_logged_without_leaving_it(responder, served, tmp_path):
+    r = responder()
+    asyncio.run(r._follow_model())
+    model_command(f"/model executor {TABLE} --session")
+    served.discard(TABLE)  # a failed probe must not move the conversation
+    asyncio.run(r._follow_model())
+    asyncio.run(r._follow_model())
+    log, = (tmp_path / "journal" / "llm-routing").glob("*.jsonl")
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [(x["reason"], x["model_id"]) for x in rows if x["agent"] == "executor"][-2:] == [
+        ("table", TABLE), ("session", TABLE)]

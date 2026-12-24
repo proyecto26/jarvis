@@ -204,6 +204,7 @@ class RealExecutorResponder:
         # request that is already running on this one.
         self._agent = executor_agent.clone()
         self._model_id: Optional[str] = None  # registry id, once resolved
+        self._model_source: Optional[str] = None  # table, saved, session or fallback
         self._runner = InMemoryRunner(agent=self._agent, app_name=self._APP_NAME)
         self._session_id: Optional[str] = None
         # ADK sessions are strictly sequential conversations: overlapping
@@ -214,22 +215,38 @@ class RealExecutorResponder:
         # exchanges, but the invariant belongs to the session owner.
         self._invocation_lock = asyncio.Lock()
 
-    def _refresh_model(self) -> None:
+    async def _follow_model(self) -> None:
         """Before a message: follow /model, or leave the fallback once the chosen
-        model can be served. A conversation already on its chosen model stays there
-        even if a probe fails, so a slow answer never moves it to the cloud."""
+        model can be served.
+
+        The thread only resolves the model. Cancelling a message does not stop the
+        thread, so a late result must not reach the agent of a newer message."""
+        resolved = await asyncio.to_thread(self._resolve_model)
+        if resolved is None:
+            return
+        model_id, self._model_source, adk = resolved
+        if model_id != self._model_id:
+            self._agent.model, self._model_id = adk, model_id
+
+    def _resolve_model(self) -> Optional[tuple]:
+        """(registry id, source, ADK model), or None when nothing changed. A
+        conversation already on its chosen model stays there even if a probe fails,
+        so a slow answer never moves it to the cloud."""
         from triforce.config import Config
 
         if not Config.router_enabled():
-            return
+            return None
         from triforce.llm.adk import agent_model
         from triforce.llm.router import get_router
 
-        if get_router().options("executor")[0][0].id == self._model_id:
-            return
+        chosen, source = get_router().options("executor")[0]
+        if chosen.id == self._model_id:
+            if source == self._model_source:
+                return None
+            get_router().record("executor", chosen, source)
+            return chosen.id, source, None
         model, adk = agent_model("executor")
-        if model.id != self._model_id:
-            self._agent.model, self._model_id = adk, model.id
+        return model.id, source if model.id == chosen.id else "fallback", adk
 
     async def _ensure_session(self) -> str:
         if self._session_id is None:
@@ -257,7 +274,7 @@ class RealExecutorResponder:
         # connection layer guarantees the generator is always finalized
         # (aclose) so the lock is released even on cancel/abandonment.
         async with self._invocation_lock:
-            await asyncio.to_thread(self._refresh_model)
+            await self._follow_model()
             session_id = await self._ensure_session()
             content = types.Content(role="user", parts=[types.Part(text=text)])
 
