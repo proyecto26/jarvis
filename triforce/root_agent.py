@@ -43,7 +43,7 @@ Current mode context: { mode_context? }
 
 root_agent = Agent(
     name="jarvis",
-    model=Config.ROOT_MODEL,
+    model=Config.model_for("root", Config.ROOT_MODEL),
     description="JARVIS — the AGI Trinity. Routes to Awake, Sleep, or Reflective operating modes.",
     instruction=ROOT_INSTRUCTION,
     sub_agents=[awake_pipeline, dream_state, reflective_session],

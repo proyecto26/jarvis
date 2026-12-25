@@ -1,5 +1,10 @@
 # Design — Specialized LLM Router
 
+> **Changed by issue #8.** The per-agent policies and the scoring described below
+> were removed. `triforce/llm/agents.yaml` now names one model and an optional
+> fallback per agent. The registry, the decision log and the `local-only` rule
+> stay as described.
+
 ## Context
 
 DANTE today picks LLMs in exactly one place: `triforce/config.py`, hardcoding one Gemini model per Trinity role. This is fine for an MVP but it precludes three things the recent work points toward:

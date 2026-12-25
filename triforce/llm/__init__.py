@@ -1,9 +1,8 @@
 """LLM Router — declarative model selection for the Trinity agents.
 
-The router picks the best (model, adapter, provider) for each LLM call based
-on a structured RouteRequest and a YAML policy file. Designed for local-first
-operation with cloud fallback (Gemini) only when allowed by the request's
-privacy class.
+The router picks the model for each agent from one table, ``agents.yaml``: a
+model and an optional fallback for when its provider does not answer. A
+``local-only`` request never gets a cloud model.
 
 Public API:
     Router          — the routing engine

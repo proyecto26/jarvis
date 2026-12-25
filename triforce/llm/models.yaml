@@ -1,11 +1,11 @@
 # DANTE LLM Registry
 #
-# Declarative model catalog. The router scores candidates from this list when
-# selecting a model for each call. To add a model: append an entry and
-# (optionally) declare an adapter that targets it in adapters/manifest.yaml.
+# Declarative model catalog. agents.yaml names the model each agent uses from
+# this list. To add a model: append an entry and (optionally) declare an adapter
+# that targets it in adapters/manifest.yaml.
 #
 # Fields:
-#   id              — internal identifier; agent policies refer to models by id
+#   id              — internal identifier; agents.yaml refers to models by id
 #   provider        — must match a registered provider name (gemini, lmstudio)
 #   base_id         — provider-specific model identifier
 #   capabilities    — list of capability tags (reasoning, tools, vision, ...)
@@ -69,7 +69,7 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [scope:direct, tier:local, family:gpt-oss, role:fast, structured_output]
+    tags: [tier:local, family:gpt-oss, role:fast, structured_output]
 
   - id: lms-glm-4.7-flash
     provider: lmstudio
@@ -81,7 +81,7 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [scope:direct, tier:local, family:glm, role:fast, structured_output]
+    tags: [tier:local, family:glm, role:fast, structured_output]
 
   - id: lms-qwen3.8-27b
     provider: lmstudio
@@ -93,7 +93,7 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [scope:direct, tier:local, family:qwen, role:balanced, role:judge, structured_output]
+    tags: [tier:local, family:qwen, role:balanced, role:judge, structured_output]
 
   - id: lms-gemma-4-26b-a4b-qat
     provider: lmstudio
@@ -105,7 +105,7 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: true
-    tags: [scope:direct, tier:local, family:gemma, role:vision, structured_output]
+    tags: [tier:local, family:gemma, role:vision, structured_output]
 
   - id: lms-nemotron-3-nano-4b
     provider: lmstudio
@@ -117,7 +117,7 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [scope:direct, tier:edge, family:nemotron, role:router, structured_output]
+    tags: [tier:edge, family:nemotron, role:router, structured_output]
 
   - id: lms-nemotron-3.5-super-vl
     provider: lmstudio
@@ -129,7 +129,7 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: true
-    tags: [scope:direct, tier:local, family:nemotron, role:deep]
+    tags: [tier:local, family:nemotron, role:deep]
 
   # Open-weight Qwen4 35B-A3B (MoE, 3B active). Local copy is Q8_0 (60.9 GB):
   # larger than 32 GB VRAM, so LM Studio offloads part of it to system RAM.
@@ -143,4 +143,4 @@ models:
     is_local: true
     supports_tools: true
     supports_vision: false
-    tags: [scope:direct, tier:local, family:qwen, role:fast, role:balanced, structured_output]
+    tags: [tier:local, family:qwen, role:fast, role:balanced, structured_output]

@@ -33,10 +33,15 @@ server = [
     "uvicorn[standard]",
     "websockets",
 ]
+# ADK agents on LM Studio models. 1.82.7 and 1.82.8 on PyPI were compromised.
+lmstudio = [
+    "litellm>=1.84",
+]
 all = [
     "jarvis-triforce[memory]",
     "jarvis-triforce[temporal]",
     "jarvis-triforce[server]",
+    "jarvis-triforce[lmstudio]",
 ]
 dev = [
     "pytest",
