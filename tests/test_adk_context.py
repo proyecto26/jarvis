@@ -295,6 +295,18 @@ async def test_chats_that_share_the_client_do_not_mix(client):
                                    {"role": "user", "content": "bye"}], None)
 
 
+async def test_chats_that_start_with_the_same_words_keep_their_own_count(client, monkeypatch):
+    monkeypatch.setattr(LMStudioProvider, "loaded_context", lambda self, model_id: None)
+    client.counts[:] = [3500, 200, 2048]
+    hi = {"role": "user", "content": "hi"}
+    guided = {"role": "system", "content": "Help.\n" + "Follow the guide. " * 610}
+    await client.acompletion("m", [guided, hi], None)
+    await client.acompletion("m", [SYSTEM, hi], None)
+    with pytest.raises(ContextFullError):  # below the 3500 of its own last prompt
+        await client.acompletion("m", [guided, hi, {"role": "assistant", "content": "hello"},
+                                       {"role": "user", "content": "row " * 700}], None)
+
+
 async def test_state_in_the_system_message_may_shrink(client):
     client.counts[:] = [1000, 320]
     state = {"role": "system", "content": "Help.\nNotes: " + "gauge ok, " * 300 + "\nEnd."}

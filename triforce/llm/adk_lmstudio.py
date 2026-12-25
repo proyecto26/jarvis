@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -66,7 +67,9 @@ class ContextCheckedClient(LiteLLMClient):
         self._served = model_id  # the loaded instance that answered last
         self._window: Optional[int] = None  # the size confirmed after the last answer
         self._no_size_until = 0.0  # the server did not report a size: do not ask again yet
-        self._sent: OrderedDict[str, SentPrompt] = OrderedDict()
+        #: Conversation digest -> the last prompts that had it. Chats that start with
+        #: the same words share a digest and differ in their system message.
+        self._sent: OrderedDict[str, list[SentPrompt]] = OrderedDict()
 
     async def acompletion(self, model, messages, tools, **kwargs):
         call = self._call(messages, tools or [])
@@ -151,9 +154,9 @@ class ContextCheckedClient(LiteLLMClient):
         out = int(getattr(usage, "completion_tokens", 0) or 0)
         if window and finish == "length" and used + out >= window:
             raise self._full(window, "the reply was stopped because the context filled up")
-        self._sent[call.key] = SentPrompt(call.messages[0]["content"],
-                                          len(call.messages) - 1, used)
-        self._sent.move_to_end(call.key)
+        now = SentPrompt(call.messages[0]["content"], len(call.messages) - 1, used)
+        others = [s for s in self._sent.pop(call.key, []) if s.system != now.system]
+        self._sent[call.key] = [*others[-7:], now]
         while len(self._sent) > _REMEMBERED:
             self._sent.popitem(last=False)
 
@@ -241,12 +244,23 @@ class ContextCheckedClient(LiteLLMClient):
         # A conversation only grows, so an earlier prompt is a prefix of this one. The
         # system message may change (ADK fills in state) and is compared separately.
         digest = hashlib.sha256(json.dumps(tools, sort_keys=True, default=str).encode())
-        sent = SentPrompt()
+        earlier = [SentPrompt()]
         for m in plain[1:]:
             digest.update(json.dumps(m, sort_keys=True).encode())
-            sent = self._sent.get(digest.hexdigest(), sent)
+            earlier = self._sent.get(digest.hexdigest(), earlier)
+        system = plain[0]["content"]
+        sent = min(earlier, key=lambda s: _changed(s.system, system))
         return _Call(plain, [len(m["reasoning"].encode("utf-8", "replace")) for m in plain],
                      json.loads(json.dumps(tools, default=str)), digest.hexdigest(), sent)
+
+
+def _changed(old: str, new: str) -> int:
+    """Characters outside the start and the end that both texts share."""
+    if old == new:
+        return 0
+    start = len(os.path.commonprefix([old, new]))
+    end = len(os.path.commonprefix([old[start:][::-1], new[start:][::-1]]))
+    return len(old) + len(new) - 2 * (start + end)
 
 
 def _plain(message: Any) -> dict:
