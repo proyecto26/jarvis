@@ -145,7 +145,11 @@ sees every call of every agent. It ends the turn with `ContextFullError` when:
   which had none of the reasoning that can go. Check 1 still counts it in full,
   so a chat can stop a little early. The same happens near the limit
   after the state in the system message shrinks, as for DurableHand's notes.
-- When the server reports no size only check 2 applies.
+- When the server reports no size only check 2 applies. It can miss a cut, most
+  easily when another chat has the same first words and the same state.
+- Without a remembered prompt (after a switch with `/model`, or after 256 other
+  prompts) all earlier reasoning counts as text. A chat with a lot of it can then
+  be stopped although its template would leave it out.
 - The history is not trimmed: a chat that filled its context needs a new one.
 - The default address is `127.0.0.1`. On Windows `localhost` tries IPv6 first,
   which took 2 seconds for each connection.
