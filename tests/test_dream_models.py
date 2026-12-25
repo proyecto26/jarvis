@@ -1,11 +1,13 @@
 """The dream cycle and the reflective agent run on the models agents.yaml names."""
 
+import asyncio
 import json
 import threading
 import time
 import uuid
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -223,6 +225,27 @@ async def test_a_slow_answer_sends_heartbeats(lm, monkeypatch):
     assert during[0] >= 3
 
 
+async def test_a_gemini_call_does_not_hold_up_other_activities(monkeypatch):
+    """Heartbeats of a local answer share the event loop with it."""
+    genai = importorskip("google.genai")
+    from triforce.temporal.activities import generate_content
+
+    class Client:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                time.sleep(1)
+                return SimpleNamespace(candidates=[])
+
+    monkeypatch.setattr(genai, "Client", Client)
+    call = asyncio.create_task(ActivityEnvironment().run(generate_content, GeminiChatRequest()))
+    turns = 0
+    while not call.done():
+        await asyncio.sleep(0.05)
+        turns += 1
+    assert (await call).text == "" and turns >= 5
+
+
 async def test_only_errors_that_may_pass_are_tried_again(env, lm):
     lm.script = [(503, {}), "a whale library"]
     assert (await _dream(env, max_iterations=1)).final_idea == "a whale library"
@@ -250,18 +273,12 @@ async def test_a_cycle_from_an_older_version_does_not_hang(env, lm):
             handle = await env.client.start_workflow(
                 "DreamWorkflow", DreamWorkflowInput(), id=queue, task_queue=queue)
             while "timer_started_event_attributes" not in str(await handle.fetch_history()):
-                await activity_pause()
+                await asyncio.sleep(0.1)
     async with Worker(env.client, task_queue=queue, workflows=[DreamWorkflow],
                       activities=[resolve_dream_models, generate_text, gemini.activity()]):
         with pytest.raises(WorkflowFailureError) as failed:
             await handle.result()
     assert isinstance(failed.value.cause, ApplicationError)
-
-
-async def activity_pause():
-    import asyncio
-
-    await asyncio.sleep(0.1)
 
 
 def test_the_reflective_agent_has_its_own_row(router_on, monkeypatch):

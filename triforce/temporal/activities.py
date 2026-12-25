@@ -248,7 +248,9 @@ try:
         )
 
         try:
-            response = client.models.generate_content(
+            # In a thread, so that other activities can send their heartbeats.
+            response = await asyncio.to_thread(
+                client.models.generate_content,
                 model=request.model,
                 contents=request.contents,
                 config=config,
