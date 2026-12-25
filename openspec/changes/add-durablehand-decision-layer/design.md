@@ -271,3 +271,32 @@ Cancelling: the final container removal outlasts a cancel but gives up after 10
 minutes, counting the wait for a free worker slot. Past that, the container's own
 4 hour lifetime ends it. A chat task whose start was never confirmed is cancelled
 by its id, because the server may have accepted it.
+
+## 16. Judge step in the chat path (follow-up 7.6, first cut)
+
+- `DurableHandInput.judge` (default off; the UI chat sets it unless
+  `DANTE_CHAT_JUDGE=off`) runs `dh_judge_request` once, after model resolution
+  and before any container or agent model call. Verdict: `allow`, `ask`
+  (status `ask`, the question is the answer) or `refuse` (status `refused`).
+- The model is `DANTE_JUDGE_MODEL` (default `lms-gpt-oss-20b`), which must be a
+  local LM Studio entry. `Config.JUDGE_MODEL` is not used: it names a cloud
+  model. Two loaded models share GPU memory.
+- Fail closed: unavailable model, timeout, invalid JSON, unknown verdict, or
+  `ask` without a question ends the task with `error` and a fix.
+- A request longer than the loaded context is refused, not cut. Measured on
+  LM Studio with `gpt-oss-20b` and `nemotron-3-nano-4b` loaded at 4096: one system
+  and one user message of 4,099 to 9,838 tokens always returned 400, so the review
+  is `unavailable` and nothing runs. This holds because the Judge sends no other
+  messages: LM Studio cuts only longer conversations.
+- The request is fenced by a per-call random tag and treated as data. The
+  Judge reads intent and clarity; the sandbox remains the enforcement boundary,
+  and the Judge approves no host command. A probabilistic reviewer can be
+  talked round: nothing may rely on it for safety.
+- A request whose task did not finish (asked, refused, stopped, failed or over
+  budget) is recorded before it starts and carried
+  uncut into the next task, so its limits are not lost, up to 20,000
+  characters; past that the user restates it. Once a task finishes, context is
+  clipped again.
+- Not covered: the gate's `pending_approval` (7.2) and per-action review.
+- Rollout: a worker on older code ignores the field and runs the task without
+  a review. Restart all workers on a queue before relying on it.

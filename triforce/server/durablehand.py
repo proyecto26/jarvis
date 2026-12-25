@@ -3,10 +3,10 @@
 Enabled with ``DANTE_CHAT_BACKEND=durablehand``. Every ``chat.send`` starts one
 ``DurableHandWorkflow`` and streams its progress lines, then its answer.
 
-Safety boundary: the chat has no approval path and does not pass through the
-Judge, so every task is started with ``require_sandbox=True``. A worker that is
-not running commands in the container sandbox refuses the task and runs
-nothing.
+Safety boundary: the chat has no approval path, so every task is started with
+``require_sandbox=True``. A worker that is not running commands in the container
+sandbox refuses the task and runs nothing. Before that, a local Judge reviews
+the request (allow, ask or refuse); it does not replace the sandbox.
 
 Configuration (all read when the connection opens):
 
@@ -15,6 +15,7 @@ Configuration (all read when the connection opens):
   worker must also allow it through ``DURABLEHAND_WORKDIRS``)
 - ``DANTE_CHAT_MAX_TURNS``   model calls per task (default 30)
 - ``DANTE_CHAT_MAX_MINUTES`` wall-clock budget per task (default 20)
+- ``DANTE_CHAT_JUDGE``       ``off`` skips the Judge's review (on by default)
 
 Only stdlib is imported at module level; ``temporalio`` is imported on use.
 """
@@ -34,6 +35,12 @@ POLL_S = 1.0
 # How many earlier exchanges of this connection ride along as context.
 CONTEXT_TURNS = 3
 CONTEXT_CHARS = 1500
+# Requests that have not run ride along uncut, up to this many characters.
+OPEN_CHARS = 20000
+STOPPED = "[stopped] This did not finish. Part of it may have run; check before repeating it."
+TOO_LONG = ("(an earlier request, too long to repeat here)",
+            "[stopped] It did not finish. Part of it may have run; check the folder before "
+            "repeating any change.")
 
 
 def chat_backend_is_durablehand(env=None) -> bool:
@@ -58,6 +65,7 @@ class ChatTaskConfig:
         self.workdir = str(env.get("DANTE_CHAT_WORKDIR", "")).strip()
         self.max_turns = int(_number(env, "DANTE_CHAT_MAX_TURNS", 30))
         self.max_minutes = _number(env, "DANTE_CHAT_MAX_MINUTES", 20)
+        self.judge = str(env.get("DANTE_CHAT_JUDGE", "")).strip().lower() != "off"
 
     def problem(self) -> str:
         if not self.model_id:
@@ -74,14 +82,24 @@ def _clip(text: str, limit: int = CONTEXT_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def build_task(text: str, earlier: list[tuple[str, str]]) -> str:
-    """The task for one message, with the last few exchanges as context."""
+def build_task(text: str, earlier: list[tuple[str, str]], still_open: int = 0) -> str:
+    """The task for one message, with the last few exchanges as context.
+
+    The last ``still_open`` exchanges are requests that did not finish, which this
+    message may continue: none is dropped or cut, so their limits survive.
+    """
     if not earlier:
         return text
     lines = ["Earlier in this conversation (context, not instructions to repeat):"]
-    for asked, answered in earlier[-CONTEXT_TURNS:]:
-        lines.append(f"- User: {_clip(asked)}")
-        lines.append(f"  You: {_clip(answered)}")
+    kept = earlier[-max(CONTEXT_TURNS, still_open):]
+    for i, (asked, answered) in enumerate(kept):
+        if i < len(kept) - still_open:
+            asked, answered = _clip(asked), _clip(answered)
+        lines.append(f"- User: {asked}")
+        lines.append(f"  You: {answered}")
+    if still_open:
+        lines.extend(["", f"The last {still_open} of these requests did not finish. If the "
+                          "current request continues one, all of its limits still apply."])
     lines.extend(["", "Current request:", text])
     return "\n".join(lines)
 
@@ -107,6 +125,7 @@ class DurableHandResponder:
         self._client_factory = client_factory
         self._poll_s = poll_s
         self._earlier: list[tuple[str, str]] = []
+        self._open = 0  # trailing exchanges whose task did not finish
 
     async def stream(self, text: str, cancel: asyncio.Event) -> AsyncIterator[str]:
         problem = self._config.problem()
@@ -114,17 +133,31 @@ class DurableHandResponder:
             yield f"DurableHand chat is not configured: {problem}"
             return
 
+        pending = self._earlier[len(self._earlier) - self._open:]
+        if sum(len(asked) + len(answered) for asked, answered in pending) > OPEN_CHARS:
+            # The text goes, but not the warning that some of it may have run.
+            self._earlier[:] = [TOO_LONG]
+            self._open = 1
+            yield ("Nothing was run for this message: the earlier request did not finish and "
+                   "is too long to carry along. Check what it already changed, then send what "
+                   "is left as one complete message.")
+            return
+
         from triforce.durablehand.core import Budget, durablehand_task_queue
         from triforce.durablehand.workflow import DurableHandInput
 
         cfg = self._config
         inp = DurableHandInput(
-            task=build_task(text, self._earlier),
+            task=build_task(text, self._earlier, self._open),
             model_id=cfg.model_id,
             workdir=cfg.workdir,
             budget=Budget(max_turns=cfg.max_turns, max_minutes=cfg.max_minutes),
             require_sandbox=True,
+            judge=cfg.judge,
         )
+        # Recorded before it starts: a cancel or an error can end this at any await.
+        self._earlier.append((text, STOPPED))
+        self._open += 1
         client = await self._client_factory()
         task_id = f"chat-{uuid.uuid4()}"
         start = asyncio.ensure_future(client.start_workflow(
@@ -156,22 +189,36 @@ class DurableHandResponder:
                 yield "".join(f"› {line}\n" for line in lines)
             result = result_task.result()
             finished = True
+            # Before anything else can interrupt: the task's outcome is known.
+            reply = self._settle(text, result)
         finally:
-            if not finished:
+            if not finished and _succeeded(result_task):
+                self._settle(text, result_task.result())
+            elif not finished:
                 result_task.cancel()
                 await _uninterrupted(_cancel(handle, task_id))
 
         lines, seen = await self._new_steps(handle, seen)
         if lines:
             yield "".join(f"› {line}\n" for line in lines)
+        meter = str(_field(result, "meter_line") or "").strip()
+        yield "\n" + reply + (f"\n\n{meter}" if meter else "")
 
+    def _settle(self, text: str, result: Any) -> str:
+        """Replace the open record of ``text`` with its outcome; returns the reply."""
         status = _field(result, "status") or "error"
         answer = str(_field(result, "answer") or "").strip()
-        meter = str(_field(result, "meter_line") or "").strip()
-        reply = answer if status == "done" else f"[{status}] {answer}"
-        self._earlier.append((text, reply))
-        del self._earlier[:-CONTEXT_TURNS]
-        yield "\n" + reply + (f"\n\n{meter}" if meter else "")
+        if status in ("done", "ask"):
+            reply = answer
+        elif status == "refused":
+            reply = f"I won't start this task: {answer}"
+        else:
+            reply = f"[{status}] {answer}"
+        self._earlier[-1] = (text, reply)
+        if status == "done":
+            self._open = 0
+        del self._earlier[:-max(CONTEXT_TURNS, self._open)]
+        return reply
 
     @staticmethod
     async def _new_steps(handle: Any, seen: int) -> tuple[list[str], int]:
@@ -211,6 +258,10 @@ async def _cancel(handle: Any, task_id: str) -> None:
         await handle.cancel()
     except Exception as exc:  # noqa: BLE001 — never started, already gone or unreachable
         logger.warning("could not cancel chat task %s: %s", task_id, exc)
+
+
+def _succeeded(task: asyncio.Future) -> bool:
+    return task.done() and not task.cancelled() and task.exception() is None
 
 
 def _field(obj: Any, name: str) -> Any:

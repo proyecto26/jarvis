@@ -1,5 +1,6 @@
 """DurableHand activities — every non-deterministic step lives here.
 
+- ``dh_judge_request`` one review of the request by a local model (opt-in)
 - ``dh_llm_turn``     one model call through the router's provider layer
 - ``dh_assess_shell`` System-One decision + ActionGate for a shell command
 - ``dh_run_shell``    run one command with heartbeats and a hard timeout
@@ -19,6 +20,15 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from triforce.durablehand.core import truncate_middle
+from triforce.durablehand.judge import (
+    DEFAULT_JUDGE_MODEL,
+    JUDGE_MAX_TOKENS,
+    JUDGE_SCHEMA,
+    JUDGE_TIMEOUT_S,
+    JudgeVerdict,
+    judge_messages,
+    parse_verdict,
+)
 
 
 #: Providers whose adapter round-trips tool calls + tool results natively.
@@ -274,6 +284,48 @@ async def dh_resolve_model(model_id: str) -> ModelInfo:
     return ModelInfo(m.id, m.provider, sorted(m.tags), m.cost_per_1k_tokens_usd,
                      m.context_window, m.provider in SUPPORTED_PROVIDERS,
                      sandbox_network() if sandbox_enabled() else None)
+
+
+@activity.defn
+async def dh_judge_request(task: str) -> JudgeVerdict:
+    """Review a request with a local model. Every failure is returned as
+    ``unavailable`` rather than raised, so no chat text reaches a log line."""
+    from triforce.llm.providers.registry import get_provider
+    from triforce.llm.registry import get_registry
+
+    model_id = os.getenv("DANTE_JUDGE_MODEL", "").strip() or DEFAULT_JUDGE_MODEL
+    model = get_registry().get(model_id)
+    if model is None:
+        return JudgeVerdict("unavailable", f"DANTE_JUDGE_MODEL {model_id!r} is not in "
+                            "triforce/llm/models.yaml. Set it on the worker to a local "
+                            "LM Studio model id")
+    if not model.is_local or model.provider != "lmstudio":
+        return JudgeVerdict("unavailable", f"DANTE_JUDGE_MODEL {model_id!r} is not a local "
+                            "LM Studio model, and the Judge uses no other kind. "
+                            f"Set it on the worker to one such as {DEFAULT_JUDGE_MODEL}")
+    fix = (f"Start the LM Studio server, check that {model.base_id} is installed (`lms ls`) "
+           "and that the worker's LMSTUDIO_BASE_URL points to it. A very long request may "
+           "also exceed the loaded model's context")
+    provider = get_provider(model.provider)
+    if provider is None:
+        return JudgeVerdict("unavailable", "the LM Studio provider is not available on the worker")
+    params = {"temperature": 0, "max_tokens": JUDGE_MAX_TOKENS,
+              "timeout_seconds": JUDGE_TIMEOUT_S, "response_schema": JUDGE_SCHEMA,
+              "response_schema_name": "judge_verdict"}
+    try:
+        resp = await asyncio.wait_for(
+            asyncio.to_thread(provider.generate, model.base_id, judge_messages(task), None,
+                              params),
+            JUDGE_TIMEOUT_S,
+        )
+    except Exception as exc:  # noqa: BLE001 — fail closed, whatever went wrong
+        if isinstance(exc, asyncio.TimeoutError) or "Timeout" in type(exc).__name__:
+            return JudgeVerdict("unavailable",
+                                f"the model did not answer within {JUDGE_TIMEOUT_S:g} s. {fix}")
+        # The type only: an exception message may quote the request.
+        return JudgeVerdict("unavailable",
+                            f"the model call failed ({type(exc).__name__}). {fix}")
+    return parse_verdict(resp.text)
 
 
 @activity.defn
@@ -594,5 +646,5 @@ def _kill_tree(pid: int) -> None:
         pass
 
 
-ALL_ACTIVITIES = [dh_resolve_model, dh_llm_turn, dh_assess_shell, dh_run_shell,
-                  dh_verify_approval, dh_sandbox_stop]
+ALL_ACTIVITIES = [dh_resolve_model, dh_judge_request, dh_llm_turn, dh_assess_shell,
+                  dh_run_shell, dh_verify_approval, dh_sandbox_stop]
