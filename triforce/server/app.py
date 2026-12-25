@@ -25,6 +25,7 @@ from typing import AsyncIterator, Dict, Optional, Tuple
 
 from triforce.server import protocol
 from triforce.server.executor import build_responder
+from triforce.server.model_command import is_model_command, model_command
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,10 @@ def _stall_timeout_s() -> float:
         return max(1.0, float(os.getenv("DANTE_STREAM_STALL_TIMEOUT_S", "120")))
     except ValueError:
         return 120.0
+
+
+async def _model_reply(text: str, simulated: bool) -> AsyncIterator[str]:
+    yield await asyncio.to_thread(model_command, text, simulated=simulated)
 
 
 class Connection:
@@ -234,7 +239,10 @@ class Connection:
         leaving the exchange pending forever. Returns False when the
         exchange was terminated by an error frame.
         """
-        stream = self._responder.stream(text, cancel)
+        if is_model_command(text):
+            stream = _model_reply(text, self._simulated)
+        else:
+            stream = self._responder.stream(text, cancel)
         cancel_waiter: asyncio.Future = asyncio.ensure_future(cancel.wait())
         try:
             first = True

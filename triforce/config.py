@@ -4,7 +4,6 @@ Loaded once at import time. Per-component sub-modules (e.g. the Temporal
 worker) re-read these values from os.getenv so they pick up runtime overrides.
 """
 
-import logging
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -29,6 +28,7 @@ class Config:
     JOURNAL_DIR: Path = PROJECT_ROOT / "journal"
     BELIEFS_PATH: Path = PROJECT_ROOT / "memory" / "judge_beliefs.json"
     KNOWLEDGE_DIR: Path = PROJECT_ROOT / "knowledge"
+    MODEL_PINS_PATH: Path = PROJECT_ROOT / "memory" / "model_pins.json"
 
     # --- Temporal durability layer ---
     TEMPORAL_ADDRESS: str = os.getenv("TEMPORAL_ADDRESS", "localhost:7233")
@@ -79,32 +79,16 @@ class Config:
         """What ADK's ``Agent(model=...)`` takes for this agent.
 
         With ``DANTE_ROUTER=off`` (default) this is ``fallback``. Otherwise the
-        router picks from ``triforce/llm/agents.yaml``: a model name for Gemini, a
-        ``LiteLlm`` for LM Studio. Errors in that table are raised, because
-        guessing a model could send a local-only agent to the cloud.
+        router picks from ``triforce/llm/agents.yaml`` and the choices made with
+        ``/model``: a model name for Gemini, a ``LiteLlm`` for LM Studio. Errors
+        in that table are raised, because guessing a model could send a local-only
+        agent to the cloud.
         """
         if not cls.router_enabled():
             return fallback
-        from triforce.llm import RouteRequest
-        from triforce.llm.adk import adk_model
-        from triforce.llm.router import get_router
+        from triforce.llm.adk import agent_model
 
-        router = get_router()
-        model = router.route(RouteRequest(agent=agent)).model
-        try:
-            return adk_model(model)
-        except ImportError as exc:
-            install = "install the extra with `uv sync --extra lmstudio`"
-            row = router.models_for(agent)
-            if row is None or not row.fallback or row.fallback == model.id:
-                raise RuntimeError(f"agent {agent!r} runs on {model.id}, which needs "
-                                   f"litellm; {install}") from exc
-            logging.getLogger(__name__).warning(
-                "litellm is missing, so agent %s uses its fallback %s; %s",
-                agent, row.fallback, install,
-            )
-            return adk_model(router.route(
-                RouteRequest(agent=agent, forced_model_id=row.fallback)).model)
+        return agent_model(agent)[1]
 
     @classmethod
     def gemini_model_for(cls, agent: str, fallback: str) -> Optional[str]:
@@ -112,12 +96,9 @@ class Config:
         AwakeWorkflow). None when the table keeps this agent off the cloud."""
         if not cls.router_enabled():
             return fallback
-        from triforce.llm.registry import get_registry
-        from triforce.llm.router import DEFAULT_MODEL_ID, get_router
+        from triforce.llm.router import get_router
 
-        row = get_router().models_for(agent)
-        for model_id in (row.model, row.fallback) if row else (DEFAULT_MODEL_ID,):
-            model = get_registry().get(model_id) if model_id else None
-            if model is not None and model.provider == "gemini":
+        for model, _ in get_router().options(agent):
+            if model.provider == "gemini":
                 return model.base_id
         return None

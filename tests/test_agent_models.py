@@ -22,10 +22,11 @@ FLASH, PRO = "gemini-3.5-flash", "gemini-3.1-pro-preview"
 
 @pytest.fixture(autouse=True)
 def up(monkeypatch, tmp_path):
-    """Provider names that answer; decisions are logged under tmp_path."""
+    """Provider names that answer; decisions and choices are kept under tmp_path."""
     monkeypatch.setattr(Config, "JOURNAL_DIR", tmp_path / "journal")
+    monkeypatch.setattr(Config, "MODEL_PINS_PATH", tmp_path / "model_pins.json")
     answering = {"lmstudio", "gemini"}
-    monkeypatch.setattr(router_module, "_provider_healthy", lambda m: m.provider in answering)
+    monkeypatch.setattr(router_module, "provider_serves", lambda m: m.provider in answering)
     return answering
 
 
@@ -188,14 +189,13 @@ async def test_a_local_only_executor_is_not_escalated_to_the_cloud(
     ("on", object(), True), ("on", FLASH, False), ("off", object(), False)])
 def test_the_chat_needs_no_gemini_key_when_the_executor_is_local(
         monkeypatch, router, model, available):
-    from triforce.agents.executor import agent
     from triforce.server import executor
 
     for name in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
                  "DANTE_FORCE_SIMULATED"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(Config, "DANTE_ROUTER", router)
-    monkeypatch.setattr(agent, "executor_agent", type("A", (), {"model": model}))
+    monkeypatch.setattr(Config, "model_for", lambda agent, fallback: model)
     assert executor.executor_available() is available
 
 
