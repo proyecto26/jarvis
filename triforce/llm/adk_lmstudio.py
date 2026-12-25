@@ -49,8 +49,13 @@ class _Call:
     key: str
     sent: SentPrompt  # the longest earlier prompt this one continues
     window: Optional[int] = None
-    need: int = 0
-    counted: int = 0
+    base: int = 0  # tokens of the next prompt besides its new text
+    added: str = ""  # that new text
+    counted: int = 0  # its tokens, once the server counted them
+
+    @property
+    def need(self) -> int:
+        return self.base + (self.counted or most_tokens(self.added))
 
 
 class ContextCheckedClient(LiteLLMClient):
@@ -100,8 +105,7 @@ class ContextCheckedClient(LiteLLMClient):
         # fit, and cuts only longer conversations.
         if len(call.messages) <= 2:
             return
-        base, added = next_prompt(call.sent, call.messages, call.tools)
-        call.need = base + most_tokens(added)
+        call.base, call.added = next_prompt(call.sent, call.messages, call.tools)
         call.window = self._window
         if call.window and call.need + reply_room(call.window) <= call.window:
             return  # far from the limit; the size is looked up again after the answer
@@ -112,9 +116,8 @@ class ContextCheckedClient(LiteLLMClient):
         if call.need + room <= call.window:
             return
         # It may not fit. The server counts the new text itself, alone.
-        if base + room <= call.window:
-            call.counted = await self._count(added)
-            call.need = base + (call.counted or most_tokens(added))
+        if call.base + room <= call.window:
+            call.counted = await self._count(call.added)
         if call.need + room > call.window:
             raise self._full(call.window, f"the next prompt (up to {call.need} tokens) "
                              "leaves no room for a reply")
@@ -133,9 +136,14 @@ class ContextCheckedClient(LiteLLMClient):
             window = self._window or window
             if not window:
                 self._size_unknown()
-        if window and call.window and window < min(call.window, call.need):
-            raise self._full(window, "a smaller loaded copy answered, so part of the "
-                             "conversation may have been dropped")
+        if window and window < call.need and window != call.window:
+            # Another size than the one checked. The new text may be far shorter than
+            # its bytes, so let the server count it before giving up the answer.
+            if not call.counted and call.base < window:
+                call.counted = await self._count(call.added)
+            if window < call.need:
+                raise self._full(window, "a smaller loaded copy answered, so part of the "
+                                 "conversation may have been dropped")
         if len(call.messages) > 2 and self._cut(call, used, window or 0):
             raise self._full(window, f"the model read only {used} tokens of a longer "
                              "conversation, so part of it was dropped and the answer was "
@@ -151,9 +159,16 @@ class ContextCheckedClient(LiteLLMClient):
 
     def _cut(self, call: _Call, used: int, window: int) -> bool:
         """``context_cut``, allowing for chat templates that leave out earlier
-        reasoning once the user writes again: the count then drops without a cut."""
+        reasoning once the user writes again: the count then drops without a cut.
+        Only the reasoning since the user wrote last can have been counted before."""
         first_new = 1 + call.sent.messages
-        old = sum(call.reasoning[:first_new])
+        old = 0
+        if any(m["role"] == "user" for m in call.messages[first_new:]):
+            for m, size in zip(reversed(call.messages[:first_new]),
+                               reversed(call.reasoning[:first_new])):
+                if m["role"] == "user":
+                    break
+                old += size
         new = sum(call.reasoning[first_new:])
         sent = SentPrompt(call.sent.system, call.sent.messages,
                           max(0, call.sent.tokens - old))

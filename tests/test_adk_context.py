@@ -186,6 +186,15 @@ async def test_a_model_reloaded_smaller_is_noticed(lm):
         await chat.say("and now?")
 
 
+async def test_a_chat_that_fits_a_smaller_reload_goes_on(lm):
+    lm.window = 32768
+    lm.script, lm.count = [("hello", 2000, "stop"), ("fine", 3000, "stop")], 1000
+    chat = Chat()
+    await chat.say("hi")
+    lm.window = 4096
+    assert await chat.say("some words " * 460) == "fine" and len(lm.probes) == 1
+
+
 async def test_without_a_size_a_cut_still_shows(lm):
     lm.window = None
     lm.script = [("hello", 1500, "stop"), ("fine", 1530, "stop"), ("cut", 60, "stop")]
@@ -253,6 +262,28 @@ async def test_a_template_may_leave_out_earlier_reasoning(client, reasoning, cut
             await client.acompletion("m", follow, None)
     else:
         await client.acompletion("m", follow, None)
+
+
+@pytest.mark.parametrize("size", [8192, None])
+async def test_reasoning_that_was_already_left_out_does_not_hide_a_cut(client, monkeypatch, size):
+    monkeypatch.setattr(LMStudioProvider, "loaded_context", lambda self, model_id: size)
+    client.counts[:] = [1500, 1000, 1100, 500]
+    chat = _loop(True)
+    await client.acompletion("m", chat, None)
+    for text in ("now?", "and now?"):  # from here on the template leaves it out
+        chat = [*chat, {"role": "assistant", "content": "42."}, {"role": "user", "content": text}]
+        await client.acompletion("m", chat, None)
+    chat = [*chat, {"role": "assistant", "content": "42."}, {"role": "user", "content": "bye"}]
+    with pytest.raises(ContextFullError):
+        await client.acompletion("m", chat, None)
+
+
+async def test_a_cut_inside_a_tool_loop_shows_despite_its_reasoning(client):
+    client.counts[:] = [1500, 700]
+    chat = _loop(True)
+    await client.acompletion("m", chat, None)
+    with pytest.raises(ContextFullError):  # no new user message: nothing is left out
+        await client.acompletion("m", [*chat, *_loop(True)[2:]], None)
 
 
 async def test_chats_that_share_the_client_do_not_mix(client):

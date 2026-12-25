@@ -139,9 +139,9 @@ sees every call of every agent. It ends the turn with `ContextFullError` when:
 - The arithmetic is DurableHand's (`triforce/durablehand/core.py`). An earlier
   prompt is recognised by its text, so chats that share a model do not mix.
 - A lower count alone is not a cut. Nemotron's template leaves out earlier
-  reasoning once the user writes again (908 tokens, then 326). That reasoning is
-  subtracted before comparing, and still counted in full in check 1, so a chat
-  can stop a little early.
+  reasoning once the user writes again (908 tokens, then 326). The reasoning of
+  the last turn is subtracted before comparing, and still counted in full in
+  check 1, so a chat can stop a little early.
 - When the server reports no size only check 2 applies.
 - The history is not trimmed: a chat that filled its context needs a new one.
 - The default address is `127.0.0.1`. On Windows `localhost` tries IPv6 first,
