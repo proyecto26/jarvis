@@ -13,6 +13,9 @@ Everything here must be deterministic: it runs inside the Temporal workflow.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, Literal
 
@@ -64,11 +67,18 @@ class Meter:
         if not usage:
             self.usage_known = False
             return
+        u = self.spend(usage)
+        self.context_tokens = u.input + u.output
+
+    def spend(self, usage: dict) -> Usage:
+        """Count tokens of a request without making it a turn."""
+        if not usage:
+            self.usage_known = False
         u = Usage.from_dict(usage)
         self.total.input += u.input
         self.total.output += u.output
         self.total.cached += u.cached
-        self.context_tokens = u.input + u.output
+        return u
 
     @property
     def usd(self) -> float:
@@ -97,6 +107,114 @@ class Meter:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Context window
+#
+# LM Studio answers 200 to a conversation longer than the loaded context and
+# drops its middle; no request option turns that off. Measured chars per token:
+# code, prose, logs and tables 3-5.5; digit-heavy text (numbers, hashes, uuids)
+# 1-2; separator and space runs 20-60.
+# ---------------------------------------------------------------------------
+
+# No ratio is safe before a call (a lockfile is 2.5), so the text decides only
+# when it cannot matter: a token is at least one byte, and past that bound the
+# server counts the new text itself.
+
+#: (plain, digit-heavy) chars per token of the sparsest real text, once long runs
+#: are collapsed: a lower bound, for detecting a cut and crediting removed text.
+MAX_CHARS_PER_TOKEN = (8, 2.2)
+CUT_SLACK_TOKENS = 64
+MAX_REPLY_ROOM = 1024
+_LONG_RUN = re.compile(r"(.)\1{15,}", re.S)
+
+
+@dataclass
+class SentPrompt:
+    """The last request whose prompt size the server reported."""
+
+    system: str = ""
+    messages: int = 0  # history messages after the system message
+    tokens: int = 0
+
+
+def reply_room(window: int) -> int:
+    return min(MAX_REPLY_ROOM, window // 8)
+
+
+def _delta(sent: SentPrompt, messages: list[dict],
+           tools: list[dict]) -> tuple[list[str], str, int]:
+    """(added texts, removed text, new messages) since ``sent``. History only grows;
+    the system message changes in one stretch, where the notes are."""
+    system = messages[0]["content"]
+    keep = len(os.path.commonprefix([sent.system, system]))
+    old, now = sent.system[keep:], system[keep:]
+    tail = len(os.path.commonprefix([old[::-1], now[::-1]]))
+    new = messages[1 + sent.messages:]
+    parts = [now[:len(now) - tail]]
+    for m in new:
+        parts.append(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
+    if not sent.tokens:
+        parts.append(json.dumps(tools, ensure_ascii=False))
+    return parts, old[:len(old) - tail], len(new)
+
+
+def _bytes(text: str) -> int:
+    return len(text.encode("utf-8", "replace"))
+
+
+def _tokens(texts: Iterable[str], chars_per_token: tuple[float, float]) -> int:
+    plain, dense = chars_per_token
+    total = 0.0
+    for text in texts:
+        text = _LONG_RUN.sub(r"\1\1\1\1", text)
+        digits = sum(c.isdigit() for c in text)
+        total += len(text) / (dense if digits * 5 > len(text) * 2 else plain)
+    return int(total)
+
+
+def next_prompt(sent: SentPrompt, messages: list[dict],
+                tools: list[dict]) -> tuple[int, str]:
+    """(tokens the next prompt has besides its new text, that new text)."""
+    added, removed, new = _delta(sent, messages, tools)
+    # Removed text is credited with as few tokens as it can have had.
+    kept = sent.tokens - _tokens([removed], MAX_CHARS_PER_TOKEN)
+    return max(0, kept) + 8 * (new + 1), "\n".join(t for t in added if t)
+
+
+def most_tokens(text: str) -> int:
+    return _bytes(text)
+
+
+def context_cut(sent: SentPrompt, messages: list[dict], tools: list[dict],
+                window: int, reported: int, counted: int = 0) -> bool:
+    """True when the server counted clearly fewer prompt tokens than were sent.
+    ``counted`` is the server's own count of the new text, when it was asked."""
+    added, removed, new = _delta(sent, messages, tools)
+    kept = sent.tokens - _bytes(removed)
+    # Fewer than what is still there from the last prompt: a cut, however little
+    # was added. ``sent.tokens`` may itself be low after an unseen cut.
+    if reported < kept - CUT_SLACK_TOKENS:
+        return True
+    # Compared with that count, whatever size the server says it has. The quarter
+    # allows for the chat template and for JSON escapes it renders differently.
+    if counted and sent.tokens and reported < kept + counted * 3 // 4 - CUT_SLACK_TOKENS:
+        return True
+    # Below this bound everything must have fitted.
+    if sent.tokens + sum(map(_bytes, added)) + 8 * (new + 1) < window:
+        return False
+    return reported < kept + _tokens(added, MAX_CHARS_PER_TOKEN) - CUT_SLACK_TOKENS
+
+
+def context_full_message(window: int, model: str, why: str) -> str:
+    return (f"Context full: {model} is loaded with {window} tokens, and {why}. "
+            "To raise it, unload the model and load it again with a larger context "
+            f"(`lms unload <identifier>`, then `lms load {model} --context-length "
+            "<tokens>`, or the model's load settings in LM Studio), then run the task "
+            "again.")
 
 
 # ---------------------------------------------------------------------------

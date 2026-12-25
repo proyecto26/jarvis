@@ -19,7 +19,7 @@ from typing import Any
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from triforce.durablehand.core import truncate_middle
+from triforce.durablehand.core import context_full_message, truncate_middle
 from triforce.durablehand.judge import (
     DEFAULT_JUDGE_MODEL,
     JUDGE_MAX_TOKENS,
@@ -46,6 +46,9 @@ class ModelInfo:
     supported: bool
     #: Docker network mode when commands run in the container sandbox, else None.
     sandbox_network: str | None = None
+    #: Context size the model is loaded with, when the server reports it.
+    loaded_context: int | None = None
+    base_id: str = ""  # the provider's name for the model
 
 
 @dataclass
@@ -55,6 +58,8 @@ class LLMTurnRequest:
     tools: list[dict] = field(default_factory=list)
     temperature: float = 0.2
     max_tokens: int = 4096
+    #: The loaded size is known, so the lookup after this turn must not fail easily.
+    size_known: bool = False
 
 
 @dataclass
@@ -63,6 +68,11 @@ class LLMTurnResult:
     tool_calls: list[dict]
     usage: dict
     provider: str
+    #: Loaded context of the instance that served this turn; None when unknown.
+    loaded_context: int | None = None
+    finish_reason: str = ""
+    #: The server refused the prompt as longer than its context.
+    overflow: bool = False
 
 
 @dataclass
@@ -281,9 +291,37 @@ async def dh_resolve_model(model_id: str) -> ModelInfo:
     m = get_registry().get(model_id)
     if m is None:
         raise ApplicationError(f"unknown model id {model_id!r}", non_retryable=True)
+    loaded = None
+    if m.provider in SUPPORTED_PROVIDERS:
+        from triforce.llm.providers.registry import get_provider
+
+        loaded = await _loaded_context(get_provider(m.provider), m.base_id)
     return ModelInfo(m.id, m.provider, sorted(m.tags), m.cost_per_1k_tokens_usd,
                      m.context_window, m.provider in SUPPORTED_PROVIDERS,
-                     sandbox_network() if sandbox_enabled() else None)
+                     sandbox_network() if sandbox_enabled() else None, loaded,
+                     m.base_id)
+
+
+async def _loaded_context(provider: Any, served_model: str, tries: int = 1) -> int | None:
+    lookup = getattr(provider, "loaded_context", None)
+    if lookup is None or not served_model:
+        return None
+    for left in reversed(range(tries)):
+        size = await asyncio.to_thread(lookup, served_model)
+        if size or not left:
+            return size
+        await asyncio.sleep(1)
+
+
+#: What LM Studio (llama.cpp) says when even a cut prompt does not fit.
+_TOO_LONG = re.compile(r"exceeds the available context size \((\d+) tokens\)")
+
+
+def _refused_for_size(exc: Exception) -> int | None:
+    """The loaded context size, when the server refused a prompt for its length."""
+    response = getattr(exc, "response", None)
+    found = _TOO_LONG.search(getattr(response, "text", "") or "")
+    return int(found[1]) if found and getattr(response, "status_code", None) == 400 else None
 
 
 @activity.defn
@@ -304,8 +342,7 @@ async def dh_judge_request(task: str) -> JudgeVerdict:
                             "LM Studio model, and the Judge uses no other kind. "
                             f"Set it on the worker to one such as {DEFAULT_JUDGE_MODEL}")
     fix = (f"Start the LM Studio server, check that {model.base_id} is installed (`lms ls`) "
-           "and that the worker's LMSTUDIO_BASE_URL points to it. A very long request may "
-           "also exceed the loaded model's context")
+           "and that the worker's LMSTUDIO_BASE_URL points to it")
     provider = get_provider(model.provider)
     if provider is None:
         return JudgeVerdict("unavailable", "the LM Studio provider is not available on the worker")
@@ -322,6 +359,11 @@ async def dh_judge_request(task: str) -> JudgeVerdict:
         if isinstance(exc, asyncio.TimeoutError) or "Timeout" in type(exc).__name__:
             return JudgeVerdict("unavailable",
                                 f"the model did not answer within {JUDGE_TIMEOUT_S:g} s. {fix}")
+        window = _refused_for_size(exc)
+        if window:
+            return JudgeVerdict("too_long", context_full_message(
+                window, model.base_id, "the Judge cannot read this whole request, so "
+                "nothing was run"))
         # The type only: an exception message may quote the request.
         return JudgeVerdict("unavailable",
                             f"the model call failed ({type(exc).__name__}). {fix}")
@@ -352,6 +394,9 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
         status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(
             exc, "code", None
         )
+        window = _refused_for_size(exc)
+        if window:
+            return LLMTurnResult("", [], {}, model.provider, window, overflow=True)
         if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
             raise ApplicationError(f"{type(exc).__name__}: {exc}", non_retryable=True) from exc
         raise
@@ -362,8 +407,14 @@ async def dh_llm_turn(req: LLMTurnRequest) -> LLMTurnResult:
             "name": fc.get("name", ""),
             "args": fc.get("args") or {},
         })
-    return LLMTurnResult(text=resp.text, tool_calls=calls, usage=dict(resp.usage),
-                         provider=model.provider)
+    raw = resp.raw or {}
+    return LLMTurnResult(
+        text=resp.text, tool_calls=calls, usage=dict(resp.usage), provider=model.provider,
+        # Only the instance named in the response: the same model may be loaded twice.
+        loaded_context=await _loaded_context(provider, raw.get("served_model", ""),
+                                             3 if req.size_known else 1),
+        finish_reason=raw.get("finish_reason", ""),
+    )
 
 
 @activity.defn

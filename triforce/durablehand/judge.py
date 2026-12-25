@@ -62,8 +62,8 @@ Reply in JSON: "verdict", "reason" (one short sentence to the user) and "questio
 
 @dataclass
 class JudgeVerdict:
-    verdict: str  # allow | ask | refuse | unavailable
-    reason: str = ""  # for unavailable: what failed and how to fix it
+    verdict: str  # allow | ask | refuse | unavailable | too_long
+    reason: str = ""  # for the last two: what failed and how to fix it
     question: str = ""
 
 

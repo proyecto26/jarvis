@@ -422,3 +422,64 @@ async def test_a_request_too_long_for_the_context_does_not_run(monkeypatch):
     sent = provider.calls[0][1]
     assert [m["role"] for m in sent] == ["system", "user"]
     assert "never delete payroll.csv" in sent[1]["content"]
+
+
+# -- requests longer than the loaded context ---------------------------------------
+
+
+def _too_long_error():
+    import httpx
+
+    response = httpx.Response(400, text='{"error": "request (5033 tokens) exceeds the available '
+                              'context size (4096 tokens), try increasing it"}',
+                              request=httpx.Request("POST", "http://host"))
+    return httpx.HTTPStatusError("400", request=response.request, response=response)
+
+
+async def test_the_judge_says_when_the_request_does_not_fit(monkeypatch):
+    _use(monkeypatch, FakeProvider(error=_too_long_error()))
+    v = await _judge("x")
+    assert v.verdict == "too_long" and "4096 tokens" in v.reason
+    assert "--context-length" in v.reason
+
+
+async def test_a_request_too_long_for_the_judge_ends_as_context_full(env):
+    _reset(JudgeVerdict("too_long", "raise the context"))
+    result, lines = await _run(env, judge=True)
+    assert (result.status, result.turns) == ("context_full", 0)
+    assert "raise the context" in result.answer and RAN == [] and len(SCRIPT) == 2
+    assert lines[-1].startswith("judge: ")
+
+
+async def test_an_allowed_request_too_long_for_the_agent_ends_with_no_turn(env):
+    _reset(JudgeVerdict("allow", "clear"))
+    SCRIPT[:] = [LLMTurnResult("", [], {}, "lmstudio", 4096, overflow=True)]
+    result, _ = await _run(env, judge=True)
+    assert (result.status, result.turns) == ("context_full", 0) and RAN == []
+
+
+async def test_a_request_that_did_not_fit_does_not_block_the_chat(tmp_path):
+    responder, client = _chat(tmp_path, _result("context_full", "Context full."))
+    text = "".join(await _collect(responder, LONG))
+    assert "Context full." in text and "one complete message" in text
+    client.handle._result = _result("done", "hi", turns=1)
+    await _collect(responder, "hello")
+    task = client.started[-1][1].task
+    assert LIMIT not in task and "nothing was run for it" in task
+
+
+async def test_the_warning_about_an_earlier_unfinished_task_stays(tmp_path):
+    responder, client = _chat(tmp_path, _result("budget", "Stopped", turns=30))
+    await _collect(responder, LONG)
+    client.handle._result = _result("context_full", "Context full.")
+    await _collect(responder, "continue")
+    await _collect(responder, "append the rows")
+    task = client.started[-1][1].task
+    assert LIMIT not in task and "Part of it may have run" in task
+
+
+async def test_a_task_that_filled_the_context_while_working_keeps_its_limits(tmp_path):
+    responder, client = _chat(tmp_path, _result("context_full", "Context full.", turns=2))
+    await _collect(responder, LONG)
+    await _collect(responder, "continue")
+    assert LIMIT in client.started[-1][1].task

@@ -286,17 +286,62 @@ by its id, because the server may have accepted it.
 - A request longer than the loaded context is refused, not cut. Measured on
   LM Studio with `gpt-oss-20b` and `nemotron-3-nano-4b` loaded at 4096: one system
   and one user message of 4,099 to 9,838 tokens always returned 400, so the review
-  is `unavailable` and nothing runs. This holds because the Judge sends no other
-  messages: LM Studio cuts only longer conversations.
+  is `too_long`, the task ends as `context_full` and nothing runs. This holds
+  because the Judge sends no other messages: LM Studio cuts only longer
+  conversations.
 - The request is fenced by a per-call random tag and treated as data. The
   Judge reads intent and clarity; the sandbox remains the enforcement boundary,
   and the Judge approves no host command. A probabilistic reviewer can be
   talked round: nothing may rely on it for safety.
 - A request whose task did not finish (asked, refused, stopped, failed or over
-  budget) is recorded before it starts and carried
-  uncut into the next task, so its limits are not lost, up to 20,000
-  characters; past that the user restates it. Once a task finishes, context is
-  clipped again.
+  budget) is recorded before it starts and carried uncut into the next task, so
+  its limits are not lost, up to 20,000 characters. Past that the user restates
+  it, and also when it did not fit in the loaded context (§17). Once a task
+  finishes, context is clipped again.
 - Not covered: the gate's `pending_approval` (7.2) and per-action review.
 - Rollout: a worker on older code ignores the field and runs the task without
   a review. Restart all workers on a queue before relying on it.
+
+## 17. Loaded context size
+
+Measured on LM Studio: a prompt of `n_ctx` tokens or more returns HTTP 200 with
+the middle of the conversation dropped (to roughly half the window), and no
+request option turns that off. A message that cannot be dropped returns 400.
+A first prompt (system and task) is such a case: with `gpt-oss-20b` and
+`nemotron-3-nano-4b` loaded at 4096, 4,099 to 9,838 tokens always returned 400. So
+a task that starts before the size is known still ends as `context_full`.
+
+- `LMStudioProvider.loaded_context` reads `/api/v0/models`. Each instance is its
+  own id there, and a request for a model key may be served by another
+  identifier, so the size is looked up for the `model` named in each response.
+  Before the first turn only an exact loaded id counts. Anything else is unknown.
+- Unknown size: nothing changes. Known size: it is used for the status line and
+  for three checks that end the task with status `context_full` (or
+  `unknown_outcome` while a command is unverified):
+  1. before a call: the next prompt plus room for the reply (an eighth of the
+     window, at most 1024) exceeds the window;
+  2. after a call: the server counted clearly fewer prompt tokens than were sent
+     (tool calls of that answer are not run);
+  3. the server refused the prompt, or stopped the reply with the window full.
+- Once the size is known, an answer is used only if the size is confirmed after
+  it. The lookup is tried three times; then the task ends with status `error`.
+- A task that ends as `context_full` before any model turn ran nothing. The chat
+  stops carrying its text, or every later message would fail the same way, and
+  asks for one complete message. A task that filled the context while working is
+  still carried whole.
+- Check 1 assumes no chars-per-token ratio, since a lockfile (2.5) or base64 is
+  far denser than prose. It takes the last prompt's count and adds the new text
+  as one token per byte. When that could overflow, the new text alone is sent in
+  a request with `max_tokens=1` and the server's own count is used. That costs
+  one short extra call, only near the limit, and does not stop prompts that fit.
+  Removed notes are credited at 8 chars per token (2.2 digit-heavy).
+- Check 2 is the backstop: a count below what the last prompt still holds is a
+  cut. If the new text was counted, three quarters of that count must show up
+  too; otherwise it is assumed to have 8 (2.2) chars per token.
+
+Limits: the count of the new text ignores how the chat template frames each
+message (8 tokens a message are added; the reply room absorbs the rest). The
+extra call counts towards token totals and the budget, but not turns. Without a
+reported count the new text keeps its upper bound, so the task may stop early.
+If a smaller instance answers than the one checked, its answer is dropped and the
+turn is checked again for that size.

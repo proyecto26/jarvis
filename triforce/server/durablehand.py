@@ -43,6 +43,10 @@ TOO_LONG = ("(an earlier request, too long to repeat here)",
             "repeating any change.")
 
 
+NOT_RUN = ("(an earlier request, too long for the model's context)",
+           "[context_full] It did not fit, so nothing was run for it.")
+
+
 def chat_backend_is_durablehand(env=None) -> bool:
     env = os.environ if env is None else env
     return str(env.get("DANTE_CHAT_BACKEND", "")).strip().lower() == "durablehand"
@@ -214,6 +218,13 @@ class DurableHandResponder:
             reply = f"I won't start this task: {answer}"
         else:
             reply = f"[{status}] {answer}"
+        if status == "context_full" and not _field(result, "turns"):
+            # It did not fit, and would not fit in the next task either. An earlier
+            # request that may have run keeps its warning.
+            self._earlier[:] = [NOT_RUN if self._open == 1 else TOO_LONG]
+            self._open = 1
+            return (f"{reply}\n\nNothing was run for this message, and the conversation so "
+                    "far is not carried along. Send what you need as one complete message.")
         self._earlier[-1] = (text, reply)
         if status == "done":
             self._open = 0

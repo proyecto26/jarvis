@@ -157,6 +157,13 @@ no cloud model in `agents.yaml` refuses one here too.
 
 `chat_judge` is listed read-only, and DurableHand tasks keep `DANTE_CHAT_MODEL`.
 
+With an LM Studio model the meter shows the context size the model is loaded
+with, and a task that no longer fits ends with `[context_full]` and how to raise
+it. LM Studio would otherwise drop the middle of the conversation and answer
+anyway. Near the limit, one extra one-token request counts the new text.
+There is no history compaction. If a message does not fit at all, nothing runs
+and the chat starts over from the next message.
+
 ## Real Executor vs simulated
 
 At connection time the server picks a responder (`triforce/server/executor.py`):
