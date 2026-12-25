@@ -1,4 +1,4 @@
-"""Temporal Activities for Gemini LLM calls and dynamic tool dispatch.
+"""Temporal Activities for LLM calls and dynamic tool dispatch.
 
 Each Activity is a durable unit of work — if the worker crashes mid-activity,
 Temporal will retry it on a new worker without re-executing completed activities.
@@ -9,6 +9,7 @@ Install with: pip install jarvis-triforce[temporal]
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from dataclasses import dataclass, field
@@ -47,6 +48,71 @@ class GeminiChatResponse:
     text: str = ""
     function_calls: list[dict[str, Any]] = field(default_factory=list)
     raw_parts: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class DreamModelsRequest:
+    """Model ids given to one dream cycle. None means the agent's own model."""
+
+    dreamer: Optional[str] = None
+    judge: Optional[str] = None
+
+
+@dataclass
+class AgentModel:
+    """The provider and the name it knows the model by."""
+
+    provider: str
+    name: str
+
+
+@dataclass
+class DreamModels:
+    dreamer: AgentModel
+    judge: AgentModel
+
+
+#: ApplicationError type: the prompt or its reply did not fit in the loaded context.
+CONTEXT_FULL = "ContextFull"
+
+#: Seconds a local model may take, including loading it. A 27B model that shares
+#: the GPU took 4 minutes for one answer. Heartbeats notice a dead worker sooner.
+LOCAL_TIMEOUT_S = 1800
+HEARTBEAT_S = 10
+
+
+def _agent_model(agent: str, given: Optional[str], legacy: str) -> AgentModel:
+    """``given`` if there is one, else the router's pick, or ``legacy`` with
+    ``DANTE_ROUTER=off``. Blocking: the router may probe LM Studio."""
+    from triforce.config import Config
+
+    if not given and not Config.router_enabled():
+        return AgentModel("gemini", legacy)
+    from triforce.llm.registry import get_registry
+    from triforce.llm.router import get_router
+    from triforce.llm.types import RouteRequest
+
+    if given:
+        model = get_registry().get(given)
+        if model is None:  # a Gemini name that models.yaml does not list
+            return AgentModel("gemini", given)
+    else:
+        model = get_router().route(RouteRequest(agent=agent)).model
+    return AgentModel(model.provider, model.base_id)
+
+
+def _as_messages(request: GeminiChatRequest) -> list[dict]:
+    """The text turns as one system and one user message.
+
+    LM Studio refuses such a prompt when it does not fit. From a longer
+    conversation it silently drops the middle.
+    """
+    *earlier, last = ["".join(p.get("text", "") for p in turn["parts"])
+                      for turn in request.contents]
+    if earlier:
+        last = "\n\n---\n\n".join(["Your earlier replies, oldest first:", *earlier, last])
+    return [{"role": "system", "content": request.system_instruction},
+            {"role": "user", "content": last}]
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +248,9 @@ try:
         )
 
         try:
-            response = client.models.generate_content(
+            # In a thread, so that other activities can send their heartbeats.
+            response = await asyncio.to_thread(
+                client.models.generate_content,
                 model=request.model,
                 contents=request.contents,
                 config=config,
@@ -231,6 +299,60 @@ try:
             function_calls=function_calls,
             raw_parts=raw_parts,
         )
+
+    @activity.defn
+    async def resolve_dream_models(request: DreamModelsRequest) -> DreamModels:
+        """The models of one dream cycle. An activity, because the answer depends
+        on settings, saved ``/model`` choices and whether LM Studio answers."""
+        from triforce.config import Config
+
+        def resolve() -> DreamModels:
+            return DreamModels(
+                dreamer=_agent_model("dreamer", request.dreamer, Config.DREAMER_MODEL),
+                judge=_agent_model("judge_collaborator", request.judge, Config.JUDGE_MODEL),
+            )
+
+        return await asyncio.to_thread(resolve)
+
+    @activity.defn
+    async def generate_text(provider_name: str, request: GeminiChatRequest) -> GeminiChatResponse:
+        """One text reply from a provider other than Gemini. No tools."""
+        import httpx
+        from temporalio.exceptions import ApplicationError
+
+        from triforce.llm.providers import get_provider
+        from triforce.llm.providers.lmstudio import refused_size
+
+        provider = get_provider(provider_name)
+        if provider is None:
+            raise ValueError(f"no provider {provider_name!r}")
+
+        async def beat() -> None:
+            while True:
+                activity.heartbeat()
+                await asyncio.sleep(HEARTBEAT_S)
+
+        beating = asyncio.create_task(beat())
+        try:
+            response = await asyncio.to_thread(
+                provider.generate, request.model, _as_messages(request),
+                params={"timeout_seconds": LOCAL_TIMEOUT_S})
+        except httpx.HTTPStatusError as exc:
+            code, body = exc.response.status_code, exc.response.text
+            if refused_size(body) is not None:
+                raise ApplicationError(f"{request.model}: the prompt is too long for the context "
+                                       "it is loaded with", type=CONTEXT_FULL,
+                                       non_retryable=True) from exc
+            raise ApplicationError(
+                f"{provider_name} {code}: {body[:500]}", type=f"HTTP{code}",
+                non_retryable=400 <= code < 500 and code not in (408, 429)) from exc
+        finally:
+            beating.cancel()
+        # No limit was asked for, so only the context can have stopped it.
+        if response.raw.get("finish_reason") == "length":
+            raise ApplicationError(f"{request.model}: the reply filled the context it is loaded "
+                                   "with", type=CONTEXT_FULL, non_retryable=True)
+        return GeminiChatResponse(text=response.text)
 
     @activity.defn(dynamic=True)
     async def dynamic_tool_activity(args: Sequence[RawValue]) -> dict:
@@ -305,6 +427,14 @@ except ImportError:
             "generate_content requires temporalio. "
             "Install with: pip install jarvis-triforce[temporal]"
         )
+
+    async def resolve_dream_models(request: DreamModelsRequest) -> DreamModels:
+        """Stub — temporalio not installed."""
+        raise NotImplementedError("resolve_dream_models requires temporalio")
+
+    async def generate_text(provider_name: str, request: GeminiChatRequest) -> GeminiChatResponse:
+        """Stub — temporalio not installed."""
+        raise NotImplementedError("generate_text requires temporalio")
 
     async def dynamic_tool_activity(args: list) -> dict:
         """Stub — temporalio not installed."""

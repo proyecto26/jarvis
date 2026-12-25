@@ -20,6 +20,9 @@ agents:
   judge_collaborator:
     model: lms-qwen3.8-27b
     fallback: gemini-3.1-pro-preview
+  reflective:
+    model: lms-qwen3.8-27b
+    fallback: gemini-3.1-pro-preview
   dreamer:
     model: lms-qwen3.8-27b
     fallback: gemini-3.1-pro-preview

@@ -35,6 +35,8 @@ async def start_worker() -> None:
     )
     from triforce.temporal.activities import (
         generate_content,
+        generate_text,
+        resolve_dream_models,
         dynamic_tool_activity,
     )
     logger.info(
@@ -50,7 +52,8 @@ async def start_worker() -> None:
         client,
         task_queue=Config.TEMPORAL_TASK_QUEUE,
         workflows=[AwakeWorkflow, DreamWorkflow, ConsolidationWorkflow],
-        activities=[generate_content, dynamic_tool_activity],
+        activities=[generate_content, generate_text, resolve_dream_models,
+                    dynamic_tool_activity],
     )
 
     # DurableHand runs shell commands as the signed-in user, so it is OFF unless

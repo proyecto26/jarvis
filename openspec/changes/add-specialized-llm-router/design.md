@@ -154,6 +154,26 @@ sees every call of every agent. It ends the turn with `ContextFullError` when:
 - The default address is `127.0.0.1`. On Windows `localhost` tries IPv6 first,
   which took 2 seconds for each connection.
 
+## Dream cycle and reflective agent (issue #13)
+
+Both ignored `agents.yaml` and stayed on Gemini. Now:
+
+- `DreamWorkflow` asks `resolve_dream_models` for its models once, when a cycle
+  starts. It is an activity, so a replay sees the same answer. A choice saved with
+  `/model` reaches the next cycle, not the one that is running.
+- Gemini still goes through `generate_content`. Any other provider goes through
+  `generate_text`, which sends one system and one user message. LM Studio refuses
+  such a prompt when it does not fit, and cuts only longer conversations.
+- A cycle whose ideas fill the context ends with the ideas so far and
+  `context_full`. If LM Studio stops in the middle, the cycle fails after its
+  retries. It does not move to Gemini halfway.
+- A local answer may take 30 minutes: `qwen3.8-27b` on a busy GPU took about 4.
+  The activity sends heartbeats, so a dead worker is noticed in a minute.
+- A cycle that was running during the upgrade fails when it is replayed. Without
+  that it would stay open, and the schedule skips new cycles while one is open.
+- `reflective_session` has its own `reflective` row.
+- With `DANTE_ROUTER=off` both use `DREAMER_MODEL` and `JUDGE_MODEL`.
+
 ## Related Work in the Repo
 
 - **`autoresearch.md`** — the memory-system autoresearch loop's "weighted RRF" pattern is structurally identical to fallback-chain scoring here.
