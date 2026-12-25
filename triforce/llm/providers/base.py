@@ -53,6 +53,10 @@ class Provider(ABC):
     def health(self, timeout_ms: int = 200) -> bool:
         """Lightweight probe — return True if the provider is responsive."""
 
+    def has_model(self, model_base_id: str) -> bool:
+        """Whether the provider can serve this model, as far as it knows."""
+        return True
+
     def capabilities(self) -> set[str]:
         """Optional capability hints (rarely used; models declare their own)."""
         return set()

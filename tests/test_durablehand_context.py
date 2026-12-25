@@ -403,3 +403,15 @@ async def test_a_known_size_is_looked_up_again(monkeypatch, known, size):
     turn = await activities.dh_llm_turn(
         LLMTurnRequest("lms-nemotron-3-nano-4b", [], size_known=known))
     assert turn.loaded_context == size
+
+
+async def test_running_out_of_budget_still_reports_an_unverified_command(env):
+    crash = [call("a", "shell", command="ls crash")]
+    # The turn budget ends the task right after the command...
+    r = await run(env, turn(calls=crash, used=100), turn("never"), budget=Budget(max_turns=1))
+    assert r.status == "unknown_outcome" and "turn budget" in r.answer and len(ASKED) == 1
+    # ...or the count of the new text uses up what was left.
+    crash = [call("a", "shell", command="ls crash " + "ab " * 1000)]
+    r = await run(env, turn(calls=crash, used=2000), turn("never"), counts=[counted(800)],
+                  budget=Budget(max_usd=0.0025))
+    assert r.status == "unknown_outcome" and len(ASKED) == 1 and len(PROBES) == 1

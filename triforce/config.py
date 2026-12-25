@@ -6,6 +6,7 @@ worker) re-read these values from os.getenv so they pick up runtime overrides.
 
 import os
 from pathlib import Path
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 
@@ -17,7 +18,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 class Config:
     """Central configuration — model, path, Temporal, and memory settings."""
 
-    # --- Trinity model selection (LLM router will replace these) ---
+    # --- Trinity model selection while DANTE_ROUTER is off ---
     DREAMER_MODEL: str = os.getenv("DREAMER_MODEL", "gemini-3.1-pro-preview")
     JUDGE_MODEL: str = os.getenv("JUDGE_MODEL", "gemini-3.5-flash")
     EXECUTOR_MODEL: str = os.getenv("EXECUTOR_MODEL", "gemini-3.5-flash")
@@ -27,6 +28,7 @@ class Config:
     JOURNAL_DIR: Path = PROJECT_ROOT / "journal"
     BELIEFS_PATH: Path = PROJECT_ROOT / "memory" / "judge_beliefs.json"
     KNOWLEDGE_DIR: Path = PROJECT_ROOT / "knowledge"
+    MODEL_PINS_PATH: Path = PROJECT_ROOT / "memory" / "model_pins.json"
 
     # --- Temporal durability layer ---
     TEMPORAL_ADDRESS: str = os.getenv("TEMPORAL_ADDRESS", "localhost:7233")
@@ -51,9 +53,8 @@ class Config:
     )
 
     # --- LLM Router ---
-    # When "off", agents resolve model strings from the legacy DREAMER_MODEL /
-    # JUDGE_MODEL / EXECUTOR_MODEL env vars (byte-identical to pre-router
-    # behavior). Any other value enables the router.
+    # When "off", agents use the DREAMER_MODEL / JUDGE_MODEL / EXECUTOR_MODEL /
+    # ROOT_MODEL env vars. Any other value uses triforce/llm/agents.yaml.
     DANTE_ROUTER: str = os.getenv("DANTE_ROUTER", "off")
 
     # --- Durable Awake escalation (opt-in) ---
@@ -74,29 +75,30 @@ class Config:
         return cls.DANTE_DURABLE_AWAKE.lower() not in ("off", "0", "false", "no", "")
 
     @classmethod
-    def model_for(cls, agent: str, fallback: str) -> str:
-        """Resolve the model string for an agent, honoring the router toggle.
+    def model_for(cls, agent: str, fallback: str) -> Any:
+        """What ADK's ``Agent(model=...)`` takes for this agent.
 
-        When ``DANTE_ROUTER=off`` (default), returns ``fallback``. Otherwise
-        calls the router and returns ``RouteDecision.model.base_id``. The
-        fallback is also returned if the router fails for any reason — agents
-        must remain runnable.
+        With ``DANTE_ROUTER=off`` (default) this is ``fallback``. Otherwise the
+        router picks from ``triforce/llm/agents.yaml`` and the choices made with
+        ``/model``: a model name for Gemini, a ``LiteLlm`` for LM Studio. Errors
+        in that table are raised, because guessing a model could send a local-only
+        agent to the cloud.
         """
         if not cls.router_enabled():
             return fallback
-        try:
-            from triforce.llm.router import get_router
-            from triforce.llm import RouteRequest
+        from triforce.llm.adk import agent_model
 
-            decision = get_router().route(RouteRequest(agent=agent))
-            return decision.model.base_id
-        except Exception as exc:
-            import logging
+        return agent_model(agent)[1]
 
-            logging.getLogger(__name__).warning(
-                "Router failed for agent=%s, using fallback %s: %s",
-                agent,
-                fallback,
-                exc,
-            )
+    @classmethod
+    def gemini_model_for(cls, agent: str, fallback: str) -> Optional[str]:
+        """The Gemini model name for code that only speaks Gemini (the durable
+        AwakeWorkflow). None when the table keeps this agent off the cloud."""
+        if not cls.router_enabled():
             return fallback
+        from triforce.llm.router import get_router
+
+        for model, _ in get_router().options(agent):
+            if model.provider == "gemini":
+                return model.base_id
+        return None

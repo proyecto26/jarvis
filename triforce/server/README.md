@@ -89,12 +89,40 @@ Server environment:
 - `DANTE_CHAT_MODEL` — model id from `triforce/llm/models.yaml` (required).
 - `DANTE_CHAT_WORKDIR` — absolute folder the agent works in (required).
 - `DANTE_CHAT_MAX_TURNS` (default 30), `DANTE_CHAT_MAX_MINUTES` (default 20).
+- `DANTE_CHAT_JUDGE` — `off` skips the Judge's review (on by default).
 
 It needs a Temporal server and a worker on the same machine started with
 `DURABLEHAND_ENABLED=1`, `DURABLEHAND_SANDBOX=docker` and the same folder in
 `DURABLEHAND_WORKDIRS`.
 
-The chat has no approval flow and does not pass through the Judge, so these
+### The Judge step
+
+Before a container starts or the agent's first model call, a local model reviews
+the request once (with the context the task carries) and answers:
+
+- `allow` — the task runs. Ordinary work in the folder, including editing and
+  deleting files there on request, is allowed.
+- `ask` — nothing runs; the reply is one question. Answer it in your next
+  message: requests whose task did not finish ride along in full, with their
+  limits.
+  If they exceed 20,000 characters, you are asked to send one complete message.
+- `refuse` — nothing runs; the reply says why (only for clear harm).
+
+If the review cannot be done (model or server unavailable, timeout after 120 s,
+invalid reply, not a local model), nothing runs and the reply says how to fix
+it. The verdict shows in the progress lines. The Judge checks intent and clarity
+only: it is a model and can be wrong, the Docker sandbox is what enforces limits.
+
+The model is set on the **worker**: `DANTE_JUDGE_MODEL`, a registry id of a
+local LM Studio model (default `lms-gpt-oss-20b`, about 12 GB). "Local" is the
+registry's flag: the request goes to whatever `LMSTUDIO_BASE_URL` names, so
+keep that on a machine you trust. If it differs
+from `DANTE_CHAT_MODEL`, LM Studio holds both, and they share GPU memory: a
+pair that does not fit is offloaded to system RAM, swapped or fails to load.
+Use the same id for both, or a small Judge model, on a tight GPU. Restart
+workers together: an older worker ignores the review request and runs the task.
+
+The chat has no approval flow, so these
 tasks are started with `require_sandbox`: a worker that is not in sandbox mode
 refuses the task and runs nothing. Every command also carries the boundary the
 task started with, and a worker with other `DURABLEHAND_SANDBOX` or
@@ -102,21 +130,48 @@ task started with, and a worker with other `DURABLEHAND_SANDBOX` or
 the same settings. The folder is mounted writable, so point it
 at a git repository or a copy. `chat.cancel` and a dropped connection cancel
 the task. Each message is a new task; the last three exchanges of the
-connection ride along as context. `DANTE_FORCE_SIMULATED=1` still wins.
+connection ride along as context, cut to 1,500 characters each once their task
+has run. `DANTE_FORCE_SIMULATED=1` still wins.
+
+## Changing a model: `/model`
+
+With `DANTE_ROUTER=on`, a chat message that starts with `/model` is answered by
+the server and never reaches an agent:
+
+- `/model` lists every agent, its model, where that comes from, and whether its
+  provider can serve it.
+- `/model <agent>` shows one agent and the models it may use.
+- `/model <agent> <model-id>` sets and saves the model. `all` sets every agent.
+- `/model <agent> <model-id> --session` sets it until this server stops.
+- `/model <agent> default` goes back to `triforce/llm/agents.yaml`.
+
+A session choice outranks a saved one, and both outrank `agents.yaml`. Saving a
+model drops that agent's session choice. Saved choices live in
+`memory/model_pins.json`, which git ignores.
+
+The Executor follows a change from the next message on every connection. The
+other agents do not run in this server: other processes read saved choices when
+they build them. If the chosen model cannot be served, the agent uses its
+fallback until it can (provider checks are cached for 30 seconds). An agent with
+no cloud model in `agents.yaml` refuses one here too.
+
+`chat_judge` is listed read-only, and DurableHand tasks keep `DANTE_CHAT_MODEL`.
 
 With an LM Studio model the meter shows the context size the model is loaded
 with, and a task that no longer fits ends with `[context_full]` and how to raise
 it. LM Studio would otherwise drop the middle of the conversation and answer
 anyway. Near the limit, one extra one-token request counts the new text.
-There is no history compaction.
+There is no history compaction. If a message does not fit at all, nothing runs
+and the chat starts over from the next message.
 
 ## Real Executor vs simulated
 
 At connection time the server picks a responder (`triforce/server/executor.py`):
 
-- **Real path** — activates when `google-adk` is importable AND Gemini
+- **Real path** — activates when `google-adk` is importable AND either Gemini
   credentials are configured (`GOOGLE_API_KEY` or `GEMINI_API_KEY` env/.env,
-  or `GOOGLE_GENAI_USE_VERTEXAI=true`). The connection gets its own ADK
+  or `GOOGLE_GENAI_USE_VERTEXAI=true`) or `DANTE_ROUTER=on` put the Executor on
+  LM Studio (see `triforce/llm/agents.yaml`). The connection gets its own ADK
   `InMemoryRunner` session driving `triforce.agents.executor.agent
   .executor_agent`, with SSE token streaming when the ADK version supports it.
   `server.hello` carries `simulated: false`.

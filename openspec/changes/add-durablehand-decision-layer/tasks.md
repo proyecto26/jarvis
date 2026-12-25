@@ -42,8 +42,9 @@
 - [ ] 7.3 Gemini adapter that round-trips tool calls (Ollama dropped: local models run on LM Studio)
 - [x] 7.4 Sandbox boundary for approved commands (Docker, first cut: design §13)
 - [ ] 7.5 Calibration set for the decision model (≥200 labelled commands)
-- [ ] 7.6 Route the UI chat path through the Judge/gate
+- [x] 7.6 Route the UI chat path through the Judge/gate (local Judge reviews the
+      request before anything starts: design §16; no per-action review)
 - [x] 7.8 UI chat can hand a message to a sandboxed DurableHand task
       (`DANTE_CHAT_BACKEND=durablehand`, `require_sandbox`, `progress` query).
-      The Judge is still not in this path: 7.6 stays open.
+      The Judge joined this path in 7.6.
 - [ ] 7.7 Kev-4B via llama.cpp `llama serve` as the primary System-One backend

@@ -11,7 +11,7 @@ Pass implementation status (July 2026):
   and reports SSGMGuard conflicts.
 - `compress_old_episodes()` — IMPLEMENTED. Groups 30+ day old journal weeks
   and compresses them into `Learning` OKF docs via the LLM router
-  (`consolidation` policy). Falls back to a deferred stub result when no LLM
+  (`consolidation` in `agents.yaml`). Falls back to a deferred stub result when no LLM
   is reachable — graceful degradation, never crashes.
 - `consolidate_journal_tier()` — IMPLEMENTED. TiMem-style weekly tier:
   writes `journal/YYYY-Www-summary.md` per completed ISO week via the same
@@ -59,7 +59,7 @@ def _is_availability_error(exc: Exception) -> bool:
 
     Availability: no routing candidate, local-only refusal, unhealthy
     provider, and network/timeout errors from the provider call. Everything
-    else (policy schema errors, router/provider API drift, TypeError/KeyError
+    else (agent table errors, router/provider API drift, TypeError/KeyError
     style bugs) is NOT availability and must be logged loudly.
     """
     from triforce.llm.errors import (
@@ -82,8 +82,7 @@ def _is_availability_error(exc: Exception) -> bool:
 def _llm_summarize(prompt: str) -> str | None:
     """Run one summarization prompt through the LLM router.
 
-    Routes with the ``consolidation`` policy (cheap local model preferred,
-    cloud fallback allowed), resolves the decided provider from the provider
+    Uses the ``consolidation`` model from ``agents.yaml``, resolves the decided provider from the provider
     registry, and runs a single completion.
 
     Returns the completion text, or ``None`` on ANY failure — callers treat
@@ -110,7 +109,6 @@ def _llm_summarize(prompt: str) -> str | None:
             RouteRequest(
                 agent="consolidation",
                 task_type="summarization",
-                requires_tools=False,
             )
         )
         provider = get_provider(decision.provider_name)

@@ -6,8 +6,8 @@
     async def stream(text: str, cancel: asyncio.Event) -> AsyncIterator[str]
 
 The real path drives ``triforce.agents.executor.agent.executor_agent`` through
-an ADK ``InMemoryRunner``. If google-adk is not importable, no Gemini
-credentials are configured, or ``DANTE_FORCE_SIMULATED`` is truthy, the
+an ADK ``InMemoryRunner``. If google-adk is not importable, the
+Executor has neither Gemini credentials nor an LM Studio model, or ``DANTE_FORCE_SIMULATED`` is truthy, the
 ``DemoResponder`` takes over. The two paths are protocol-indistinguishable:
 both stream text chunks and let the connection layer emit ``agent.state``
 transitions and ``chat.delta``/``chat.complete`` frames.
@@ -44,11 +44,9 @@ def _force_simulated() -> bool:
 
 
 def _have_gemini_credentials() -> bool:
-    if os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
-        return True
-    if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in _TRUTHY:
-        return True
-    return False
+    from triforce.llm.providers.gemini import have_gemini_credentials
+
+    return have_gemini_credentials()
 
 
 def executor_available() -> bool:
@@ -59,7 +57,19 @@ def executor_available() -> bool:
         import google.adk  # noqa: F401  — presence check only
     except Exception:  # noqa: BLE001 — any import failure means unavailable
         return False
-    return _have_gemini_credentials()
+    return _have_gemini_credentials() or _executor_is_local()
+
+
+def _executor_is_local() -> bool:
+    """The Executor runs on LM Studio now, which needs no Gemini key."""
+    try:
+        from triforce.config import Config
+
+        return Config.router_enabled() and not isinstance(
+            Config.model_for("executor", Config.EXECUTOR_MODEL), str)
+    except Exception as exc:  # noqa: BLE001 — degrade to the demo, never crash
+        logger.warning("Could not resolve the Executor's model: %s", exc)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +198,12 @@ class RealExecutorResponder:
 
         from triforce.agents.executor.agent import executor_agent
 
-        self._runner = InMemoryRunner(agent=executor_agent, app_name=self._APP_NAME)
+        # A copy: a /model from another connection must not switch the model of a
+        # request that is already running on this one.
+        self._agent = executor_agent.clone()
+        self._model_id: Optional[str] = None  # registry id, once resolved
+        self._model_source: Optional[str] = None  # table, saved, session or fallback
+        self._runner = InMemoryRunner(agent=self._agent, app_name=self._APP_NAME)
         self._session_id: Optional[str] = None
         # ADK sessions are strictly sequential conversations: overlapping
         # run_async calls on one session interleave history appends in
@@ -197,6 +212,39 @@ class RealExecutorResponder:
         # connection's session — the connection layer also serializes
         # exchanges, but the invariant belongs to the session owner.
         self._invocation_lock = asyncio.Lock()
+
+    async def _follow_model(self) -> None:
+        """Before a message: follow /model, or leave the fallback once the chosen
+        model can be served.
+
+        The thread only resolves the model. Cancelling a message does not stop the
+        thread, so a late result must not reach the agent of a newer message."""
+        resolved = await asyncio.to_thread(self._resolve_model)
+        if resolved is None:
+            return
+        model_id, self._model_source, adk = resolved
+        if model_id != self._model_id:
+            self._agent.model, self._model_id = adk, model_id
+
+    def _resolve_model(self) -> Optional[tuple]:
+        """(registry id, source, ADK model), or None when nothing changed. A
+        conversation already on its chosen model stays there even if a probe fails,
+        so a slow answer never moves it to the cloud."""
+        from triforce.config import Config
+
+        if not Config.router_enabled():
+            return None
+        from triforce.llm.adk import agent_model
+        from triforce.llm.router import get_router
+
+        chosen, source = get_router().options("executor")[0]
+        if chosen.id == self._model_id:
+            if source == self._model_source:
+                return None
+            get_router().record("executor", chosen, source)
+            return chosen.id, source, None
+        model, adk = agent_model("executor")
+        return model.id, source if model.id == chosen.id else "fallback", adk
 
     async def _ensure_session(self) -> str:
         if self._session_id is None:
@@ -224,6 +272,7 @@ class RealExecutorResponder:
         # connection layer guarantees the generator is always finalized
         # (aclose) so the lock is released even on cancel/abandonment.
         async with self._invocation_lock:
+            await self._follow_model()
             session_id = await self._ensure_session()
             content = types.Content(role="user", parts=[types.Part(text=text)])
 
@@ -255,7 +304,9 @@ class RealExecutorResponder:
     def _event_text(event) -> str:
         content = getattr(event, "content", None)
         parts = getattr(content, "parts", None) or []
-        return "".join(p.text for p in parts if getattr(p, "text", None))
+        # A reasoning model's thoughts are not part of its reply.
+        return "".join(p.text for p in parts
+                       if getattr(p, "text", None) and not getattr(p, "thought", False))
 
 
 # ---------------------------------------------------------------------------

@@ -272,7 +272,37 @@ minutes, counting the wait for a free worker slot. Past that, the container's ow
 4 hour lifetime ends it. A chat task whose start was never confirmed is cancelled
 by its id, because the server may have accepted it.
 
-## 16. Loaded context size
+## 16. Judge step in the chat path (follow-up 7.6, first cut)
+
+- `DurableHandInput.judge` (default off; the UI chat sets it unless
+  `DANTE_CHAT_JUDGE=off`) runs `dh_judge_request` once, after model resolution
+  and before any container or agent model call. Verdict: `allow`, `ask`
+  (status `ask`, the question is the answer) or `refuse` (status `refused`).
+- The model is `DANTE_JUDGE_MODEL` (default `lms-gpt-oss-20b`), which must be a
+  local LM Studio entry. `Config.JUDGE_MODEL` is not used: it names a cloud
+  model. Two loaded models share GPU memory.
+- Fail closed: unavailable model, timeout, invalid JSON, unknown verdict, or
+  `ask` without a question ends the task with `error` and a fix.
+- A request longer than the loaded context is refused, not cut. Measured on
+  LM Studio with `gpt-oss-20b` and `nemotron-3-nano-4b` loaded at 4096: one system
+  and one user message of 4,099 to 9,838 tokens always returned 400, so the review
+  is `too_long`, the task ends as `context_full` and nothing runs. This holds
+  because the Judge sends no other messages: LM Studio cuts only longer
+  conversations.
+- The request is fenced by a per-call random tag and treated as data. The
+  Judge reads intent and clarity; the sandbox remains the enforcement boundary,
+  and the Judge approves no host command. A probabilistic reviewer can be
+  talked round: nothing may rely on it for safety.
+- A request whose task did not finish (asked, refused, stopped, failed or over
+  budget) is recorded before it starts and carried uncut into the next task, so
+  its limits are not lost, up to 20,000 characters. Past that the user restates
+  it, and also when it did not fit in the loaded context (§17). Once a task
+  finishes, context is clipped again.
+- Not covered: the gate's `pending_approval` (7.2) and per-action review.
+- Rollout: a worker on older code ignores the field and runs the task without
+  a review. Restart all workers on a queue before relying on it.
+
+## 17. Loaded context size
 
 Measured on LM Studio: a prompt of `n_ctx` tokens or more returns HTTP 200 with
 the middle of the conversation dropped (to roughly half the window), and no
@@ -295,6 +325,10 @@ a task that starts before the size is known still ends as `context_full`.
   3. the server refused the prompt, or stopped the reply with the window full.
 - Once the size is known, an answer is used only if the size is confirmed after
   it. The lookup is tried three times; then the task ends with status `error`.
+- A task that ends as `context_full` before any model turn ran nothing. The chat
+  stops carrying its text, or every later message would fail the same way, and
+  asks for one complete message. A task that filled the context while working is
+  still carried whole.
 - Check 1 assumes no chars-per-token ratio, since a lockfile (2.5) or base64 is
   far denser than prose. It takes the last prompt's count and adds the new text
   as one token per byte. When that could overflow, the new text alone is sent in

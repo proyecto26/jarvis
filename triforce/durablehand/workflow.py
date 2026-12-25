@@ -40,6 +40,7 @@ with workflow.unsafe.imports_passed_through():
         ShellRequest,
         ShellResult,
         dh_assess_shell,
+        dh_judge_request,
         dh_llm_turn,
         dh_resolve_model,
         dh_run_shell,
@@ -64,6 +65,7 @@ with workflow.unsafe.imports_passed_through():
         reply_room,
         tool_specs,
     )
+    from triforce.durablehand.judge import JUDGE_TIMEOUT_S, JudgeVerdict
 
 
 @dataclass
@@ -78,11 +80,14 @@ class DurableHandInput:
     # Refuse to run unless the worker runs commands in the container sandbox.
     # Set by callers with no approval path of their own (the UI chat).
     require_sandbox: bool = False
+    # Have a local model review the request before anything starts.
+    judge: bool = False
 
 
 @dataclass
 class DurableHandResult:
-    status: str  # done | budget | error | unknown_outcome | context_full
+    # done | budget | error | unknown_outcome | context_full | ask | refused
+    status: str
     answer: str
     turns: int
     usd: float
@@ -179,6 +184,12 @@ class DurableHandWorkflow:
                 "running with DURABLEHAND_SANDBOX=docker. Nothing was run.",
                 Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp()),
             )
+        # Before any container or agent model call. An unsupported model is
+        # refused by the loop without either, so there is nothing to review.
+        if inp.judge and info.supported:
+            stopped = await self._review(inp, info)
+            if stopped:
+                return stopped
         if not self._sandbox:
             return await self._loop(inp, info)
         try:
@@ -199,6 +210,46 @@ class DurableHandWorkflow:
                 except Exception:  # noqa: BLE001
                     break
 
+    async def _review(self, inp: DurableHandInput,
+                      info: ModelInfo) -> DurableHandResult | None:
+        """One Judge verdict on the request. None only for an explicit allow."""
+        self._step("judge: reviewing the request")
+        try:
+            review: JudgeVerdict = await workflow.execute_activity(
+                dh_judge_request, inp.task,
+                start_to_close_timeout=timedelta(seconds=JUDGE_TIMEOUT_S + 30),
+                retry_policy=_ONCE,
+            )
+        except ActivityError as exc:
+            if is_cancelled_exception(exc):
+                raise
+            review = JudgeVerdict(
+                "unavailable", "the review did not finish. Check that the worker is "
+                "running the current version, then send the message again")
+        meter = Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp())
+        if review.verdict == "allow":
+            self._step(f"judge: allow - {review.reason}")
+            return None
+        if review.verdict == "refuse":
+            self._step(f"judge: refuse - {review.reason}")
+            return self._result("refused", review.reason or "The request is clearly harmful.",
+                                meter)
+        if review.verdict == "ask" and review.question.strip():
+            self._step("judge: ask - one detail is missing")
+            return self._result("ask", review.question, meter)
+        if review.verdict == "too_long":
+            self._step("judge: the request does not fit in its context")
+            return self._result("context_full", review.reason, meter)
+        self._step("judge: unavailable")
+        why = (review.reason if review.verdict == "unavailable"
+               else "it returned no usable verdict")
+        return self._result(
+            "error",
+            f"The Judge could not review this request, so nothing was run: {why}. "
+            "(DANTE_CHAT_JUDGE=off on the UI server turns the review off.)",
+            meter,
+        )
+
     async def _loop(self, inp: DurableHandInput, info: ModelInfo) -> DurableHandResult:
         meter = Meter(cost_per_1k=info.cost_per_1k, started_at=workflow.now().timestamp())
         if not info.supported:
@@ -217,7 +268,7 @@ class DurableHandWorkflow:
         while True:
             stop = self._admission(meter, inp.budget)
             if stop:
-                return self._result("budget", f"Stopped: {stop}.", meter)
+                return self._stopped("budget", f"Stopped: {stop}.", meter)
 
             if info.sandbox_network is None:
                 system = build_system_prompt(profile, self._notes, inp.shell, inp.workdir)
@@ -252,7 +303,7 @@ class DurableHandWorkflow:
                             need += counted or most_tokens(added)
                         stop = self._admission(meter, inp.budget)
                         if stop:
-                            return self._result("budget", f"Stopped: {stop}.", meter)
+                            return self._stopped("budget", f"Stopped: {stop}.", meter)
                     if need + reply_room(window) > window:
                         return self._context_full(
                             window, info, meter,
@@ -265,7 +316,8 @@ class DurableHandWorkflow:
                 start_to_close_timeout=self._llm_timeout(meter, inp.budget),
                 retry_policy=_LLM_RETRY,
             )
-            meter.record(turn.usage)
+            if not turn.overflow:  # a refused request used nothing and is no turn
+                meter.record(turn.usage)
             if (window and turn.loaded_context and not turn.overflow
                     and turn.loaded_context < min(window, need)):
                 # A smaller instance answered than the one checked, so the prompt may

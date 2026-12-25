@@ -8,21 +8,11 @@ class RouterError(Exception):
 
 
 class NoCandidateError(RouterError):
-    """No model in the registry satisfies the request constraints.
-
-    Raised when the fallback chain is exhausted without finding any healthy
-    candidate that meets the policy's must-have capabilities and privacy
-    class.
-    """
+    """The requested model is not in the registry."""
 
 
 class ProviderUnhealthy(RouterError):
-    """A provider failed its health check.
-
-    The router demotes unhealthy providers and continues; this exception is
-    raised only if every candidate provider is unhealthy and no fallback
-    exists.
-    """
+    """A provider failed its health check."""
 
 
 class LocalOnlyRouteFailure(RouterError):
@@ -35,4 +25,8 @@ class LocalOnlyRouteFailure(RouterError):
 
 
 class PolicyError(RouterError):
-    """A routing policy file is malformed or contradictory."""
+    """The model registry is malformed."""
+
+
+class AgentTableError(RouterError):
+    """``agents.yaml`` is malformed or names an unknown model."""

@@ -48,6 +48,13 @@ def _to_openai_tools(tools: list[dict] | None) -> list[dict] | None:
     return out
 
 
+def _model_ids(response: Any) -> frozenset[str]:
+    try:
+        return frozenset(m["id"] for m in response.json()["data"])
+    except (ValueError, TypeError, KeyError):
+        return frozenset()
+
+
 def _parse_args(raw: Any) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -72,6 +79,7 @@ class LMStudioProvider(Provider):
         self._api_key = api_key or os.getenv("LMSTUDIO_API_KEY", "lm-studio")
         self._last_health_check: float = 0.0
         self._last_health_result: bool = False
+        self._listed: frozenset[str] = frozenset()  # model ids of the last check
 
     @property
     def base_url(self) -> str:
@@ -94,6 +102,7 @@ class LMStudioProvider(Provider):
                 timeout=timeout_ms / 1000.0,
             )
             self._last_health_result = r.status_code == 200
+            self._listed = _model_ids(r)
         except Exception as exc:  # noqa: BLE001 — health is best-effort
             logger.debug("LM Studio health check failed: %s", exc)
             self._last_health_result = False
@@ -118,6 +127,11 @@ class LMStudioProvider(Provider):
         except Exception as exc:  # noqa: BLE001 — the size is optional
             logger.debug("LM Studio context lookup failed: %s", exc)
         return None
+
+    def has_model(self, model_base_id: str) -> bool:
+        """Whether the last health check listed the model: LM Studio lists the ones
+        it can load. True when that check listed nothing usable."""
+        return not self._listed or model_base_id in self._listed
 
     def build_body(
         self,
