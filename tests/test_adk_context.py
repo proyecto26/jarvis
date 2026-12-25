@@ -307,6 +307,30 @@ async def test_chats_that_start_with_the_same_words_keep_their_own_count(client,
                                        {"role": "user", "content": "row " * 700}], None)
 
 
+async def test_a_chat_that_went_further_does_not_replace_the_right_count(client, monkeypatch):
+    monkeypatch.setattr(LMStudioProvider, "loaded_context", lambda self, model_id: None)
+    client.counts[:] = [3900, 200, 700, 2048]
+    hi = {"role": "user", "content": "hi"}
+    guided = {"role": "system", "content": "Help.\n" + "Follow the guide. " * 610}
+    more = [{"role": "assistant", "content": "hello"}, {"role": "user", "content": "row " * 500}]
+    await client.acompletion("m", [guided, hi], None)
+    await client.acompletion("m", [SYSTEM, hi], None)
+    await client.acompletion("m", [SYSTEM, hi, *more], None)
+    with pytest.raises(ContextFullError):  # below the 3900 of its own last prompt
+        await client.acompletion("m", [guided, hi, *more], None)
+
+
+async def test_reasoning_is_worth_no_more_than_the_prompt_grew(client, monkeypatch):
+    monkeypatch.setattr(LMStudioProvider, "loaded_context", lambda self, model_id: None)
+    client.counts[:] = [3000, 3500, 2048]
+    chat = _loop(True)  # its reasoning is 1920 bytes, but only some 420 tokens
+    await client.acompletion("m", chat[:2], None)
+    await client.acompletion("m", chat, None)
+    with pytest.raises(ContextFullError):  # below the 3000 without any reasoning
+        await client.acompletion("m", [*chat, {"role": "assistant", "content": "42."},
+                                       {"role": "user", "content": "row " * 700}], None)
+
+
 async def test_state_in_the_system_message_may_shrink(client):
     client.counts[:] = [1000, 320]
     state = {"role": "system", "content": "Help.\nNotes: " + "gauge ok, " * 300 + "\nEnd."}

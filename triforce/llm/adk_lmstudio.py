@@ -48,7 +48,8 @@ class _Call:
     reasoning: list[int]  # bytes of earlier reasoning in each message
     tools: list
     key: str
-    sent: SentPrompt  # the longest earlier prompt this one continues
+    earlier: list[SentPrompt]  # the prompts this one may continue
+    sent: SentPrompt  # the one it does continue
     window: Optional[int] = None
     base: int = 0  # tokens of the next prompt besides its new text
     added: str = ""  # that new text
@@ -163,18 +164,19 @@ class ContextCheckedClient(LiteLLMClient):
     def _cut(self, call: _Call, used: int, window: int) -> bool:
         """``context_cut``, allowing for chat templates that leave out earlier
         reasoning once the user writes again: the count then drops without a cut.
-        Only the reasoning since the user wrote last can have been counted before."""
-        first_new = 1 + call.sent.messages
-        old = 0
+        That can only be reasoning since the user wrote last, so the prompt sent at
+        that moment is still a fair comparison."""
+        sent = call.sent
+        first_new = 1 + sent.messages
         if any(m["role"] == "user" for m in call.messages[first_new:]):
-            for m, size in zip(reversed(call.messages[:first_new]),
-                               reversed(call.reasoning[:first_new])):
-                if m["role"] == "user":
-                    break
-                old += size
-        new = sum(call.reasoning[first_new:])
-        sent = SentPrompt(call.sent.system, call.sent.messages,
-                          max(0, call.sent.tokens - old))
+            asked = max((i for i in range(1, first_new) if call.messages[i]["role"] == "user"),
+                        default=0)
+            old = sum(call.reasoning[asked + 1:first_new])
+            if old:
+                # Without that prompt, a token is at least a byte.
+                sent = (_closest([s for s in call.earlier if s.messages <= asked], sent.system)
+                        or SentPrompt(sent.system, sent.messages, max(0, sent.tokens - old)))
+        new = sum(call.reasoning[1 + call.sent.messages:])
         messages = [{**m, "content": m["content"][: len(m["content"]) - len(m["reasoning"])]}
                     for m in call.messages]
         return context_cut(sent, messages, call.tools, window, used,
@@ -244,14 +246,19 @@ class ContextCheckedClient(LiteLLMClient):
         # A conversation only grows, so an earlier prompt is a prefix of this one. The
         # system message may change (ADK fills in state) and is compared separately.
         digest = hashlib.sha256(json.dumps(tools, sort_keys=True, default=str).encode())
-        earlier = [SentPrompt()]
+        earlier: list[SentPrompt] = []
         for m in plain[1:]:
             digest.update(json.dumps(m, sort_keys=True).encode())
-            earlier = self._sent.get(digest.hexdigest(), earlier)
-        system = plain[0]["content"]
-        sent = min(earlier, key=lambda s: _changed(s.system, system))
+            earlier += self._sent.get(digest.hexdigest(), [])
+        sent = _closest(earlier, plain[0]["content"]) or SentPrompt()
         return _Call(plain, [len(m["reasoning"].encode("utf-8", "replace")) for m in plain],
-                     json.loads(json.dumps(tools, default=str)), digest.hexdigest(), sent)
+                     json.loads(json.dumps(tools, default=str)), digest.hexdigest(), earlier, sent)
+
+
+def _closest(prompts: list[SentPrompt], system: str) -> Optional[SentPrompt]:
+    """The one whose system message differs least, and of those the longest. Other
+    chats may have started with the same words."""
+    return min(prompts, key=lambda s: (_changed(s.system, system), -s.messages), default=None)
 
 
 def _changed(old: str, new: str) -> int:
