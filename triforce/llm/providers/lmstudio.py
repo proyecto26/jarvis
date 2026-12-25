@@ -1,6 +1,6 @@
 """LM Studio provider — any OpenAI-compatible Chat Completions server.
 
-LM Studio serves every locally installed model at ``http://localhost:1234/v1``
+LM Studio serves every locally installed model at ``http://127.0.0.1:1234/v1``
 (override with ``LMSTUDIO_BASE_URL``). The same provider works for any other
 OpenAI-compatible local server (llama.cpp ``llama-server``, vLLM, ...).
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -23,7 +24,7 @@ from triforce.llm.providers.base import Provider, ProviderResponse
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LMSTUDIO_BASE_URL = "http://localhost:1234/v1"
+DEFAULT_LMSTUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
 
 
 def _to_openai_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -46,6 +47,16 @@ def _to_openai_tools(tools: list[dict] | None) -> list[dict] | None:
                 }
             )
     return out
+
+
+#: What LM Studio (llama.cpp) says when even a cut prompt does not fit.
+_TOO_LONG = re.compile(r"exceeds the available context size \((\d+) tokens\)")
+
+
+def refused_size(error: str) -> int | None:
+    """The loaded context size, if ``error`` refuses a prompt for its length."""
+    found = _TOO_LONG.search(error)
+    return int(found[1]) if found else None
 
 
 def _model_ids(response: Any) -> frozenset[str]:

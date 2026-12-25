@@ -57,7 +57,7 @@ models:
     supports_vision: true
     tags: [tier:cloud, family:gemini, role:cheap]
 
-  # --- Local via LM Studio (OpenAI-compatible, http://localhost:1234/v1) ---
+  # --- Local via LM Studio (OpenAI-compatible, http://127.0.0.1:1234/v1) ---
   # base_id = the identifier printed by `lms ls`. Sized for a 32 GB GPU.
   - id: lms-gpt-oss-20b
     provider: lmstudio

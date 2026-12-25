@@ -25,12 +25,14 @@ def adk_model(model: Model) -> Any:
     import litellm  # noqa: F401 — ADK imports it lazily, so check it here
     from google.adk.models.lite_llm import LiteLlm
 
-    from triforce.llm.providers.lmstudio import DEFAULT_LMSTUDIO_BASE_URL
+    from triforce.llm.adk_lmstudio import ContextCheckedClient
+    from triforce.llm.providers.lmstudio import DEFAULT_LMSTUDIO_BASE_URL, LMStudioProvider
 
     return LiteLlm(
         model=f"openai/{model.base_id}",
         api_base=os.getenv("LMSTUDIO_BASE_URL") or DEFAULT_LMSTUDIO_BASE_URL,
         api_key=os.getenv("LMSTUDIO_API_KEY") or "lm-studio",
+        llm_client=ContextCheckedClient(LMStudioProvider(), model.base_id),
     )
 
 
