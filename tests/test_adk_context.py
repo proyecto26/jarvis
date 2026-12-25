@@ -331,6 +331,20 @@ async def test_reasoning_is_worth_no_more_than_the_prompt_grew(client, monkeypat
                                        {"role": "user", "content": "row " * 700}], None)
 
 
+async def test_other_chats_do_not_push_out_half_of_a_turn(client, monkeypatch):
+    monkeypatch.setattr(LMStudioProvider, "loaded_context", lambda self, model_id: None)
+    monkeypatch.setattr("triforce.llm.adk_lmstudio._REMEMBERED", 3)
+    client.counts[:] = [3000, 3500, 100, 100, 2048]
+    chat = _loop(True)
+    await client.acompletion("m", chat[:2], None)
+    await client.acompletion("m", chat, None)
+    for text in ("a", "b"):
+        await client.acompletion("m", [SYSTEM, {"role": "user", "content": text}], None)
+    with pytest.raises(ContextFullError):
+        await client.acompletion("m", [*chat, {"role": "assistant", "content": "42."},
+                                       {"role": "user", "content": "row " * 700}], None)
+
+
 async def test_state_in_the_system_message_may_shrink(client):
     client.counts[:] = [1000, 320]
     state = {"role": "system", "content": "Help.\nNotes: " + "gauge ok, " * 300 + "\nEnd."}
