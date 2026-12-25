@@ -37,7 +37,7 @@ to what you already know, and updating your model of the world.
 
 reflective_session = Agent(
     name="reflective_session",
-    model=Config.JUDGE_MODEL,
+    model=Config.model_for("reflective", Config.JUDGE_MODEL),
     description="Reflective mode: processes recent significant events, extracts learnings, and proposes belief updates.",
     instruction=REFLECTIVE_INSTRUCTION,
     tools=[append_to_state, write_reflection],

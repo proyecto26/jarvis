@@ -54,12 +54,10 @@ class AwakeWorkflowResult:
 class DreamWorkflowInput:
     """Input for the DreamWorkflow.
 
-    ``dreamer_model`` / ``judge_model`` default to ``None`` and are resolved to
-    ``Config.DREAMER_MODEL`` / ``Config.JUDGE_MODEL`` inside ``run()`` so the
-    DREAMER_MODEL / JUDGE_MODEL env overrides are honored. Config cannot be read
-    at class-definition time inside the Temporal workflow sandbox, so the
-    resolution is deferred to ``run()`` (where Config is passed through). Passing
-    an explicit id still overrides the env default.
+    ``dreamer_model`` / ``judge_model`` are ids from ``models.yaml`` or Gemini
+    names. ``None`` means the agent's own model, looked up when the cycle starts:
+    its row in ``agents.yaml`` or the choice saved with ``/model``, and
+    DREAMER_MODEL / JUDGE_MODEL with ``DANTE_ROUTER=off``.
     """
 
     dreamer_model: Optional[str] = None
@@ -79,6 +77,9 @@ class DreamWorkflowResult:
     # ends on max-iterations still surfaces its work instead of discarding
     # everything.
     final_idea: str = ""
+    # The cycle ended early because the ideas no longer fit in the context the
+    # local model is loaded with.
+    context_full: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -298,15 +299,23 @@ _register_tool_handlers()
 try:
     from temporalio import workflow
     from temporalio.common import RetryPolicy
+    from temporalio.exceptions import ActivityError
 
     with workflow.unsafe.imports_passed_through():
         from triforce.temporal.activities import (
+            CONTEXT_FULL,
+            HEARTBEAT_S,
+            LOCAL_TIMEOUT_S,
+            AgentModel,
+            DreamModels,
+            DreamModelsRequest,
             GeminiChatRequest,
             GeminiChatResponse,
             generate_content,
+            generate_text,
+            resolve_dream_models,
             dynamic_tool_activity,
         )
-        from triforce.config import Config
 
     # Real Trinity prompts for the Dream cycle. Imported through the sandbox
     # passthrough so the workflow uses the true prompts at runtime, but guarded
@@ -470,7 +479,30 @@ try:
                     exc_info=True,
                 )
 
-    @workflow.defn
+    async def _ask(model: AgentModel, system: str, contents: list[dict[str, Any]]) -> str:
+        """One text reply from the agent's model."""
+        request = GeminiChatRequest(
+            model=model.name, system_instruction=system, contents=contents)
+        if model.provider == "gemini":
+            response: GeminiChatResponse = await workflow.execute_activity(
+                generate_content,
+                request,
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=_RETRY_POLICY,
+            )
+        else:
+            response = await workflow.execute_activity(
+                generate_text,
+                args=[model.provider, request],
+                start_to_close_timeout=timedelta(seconds=LOCAL_TIMEOUT_S + 30),
+                heartbeat_timeout=timedelta(seconds=6 * HEARTBEAT_S),
+                retry_policy=_RETRY_POLICY,
+            )
+        return response.text
+
+    # A cycle started by an older version fails on replay instead of hanging:
+    # the schedule skips new cycles while one is open.
+    @workflow.defn(failure_exception_types=[workflow.NondeterminismError])
     class DreamWorkflow:
         """Scheduled Dreamer cycle with breakthrough detection.
 
@@ -481,73 +513,50 @@ try:
         @workflow.run
         async def run(self, input: DreamWorkflowInput) -> DreamWorkflowResult:
             """Execute a dream cycle."""
-            # Resolve models here (not at class-def time) so the DREAMER_MODEL /
-            # JUDGE_MODEL env overrides apply. Config is passed through the
-            # sandbox; these attributes are constants set once at import.
-            dreamer_model = input.dreamer_model or Config.DREAMER_MODEL
-            judge_model = input.judge_model or Config.JUDGE_MODEL
-
-            seeds_generated = 0
-            last_idea = ""
+            models: DreamModels = await workflow.execute_activity(
+                resolve_dream_models,
+                DreamModelsRequest(dreamer=input.dreamer_model, judge=input.judge_model),
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=_RETRY_POLICY,
+            )
+            result = DreamWorkflowResult()
             dream_context: list[dict[str, Any]] = []
 
             for iteration in range(input.max_iterations):
-                # Dreamer generates ideas.
-                dreamer_request = GeminiChatRequest(
-                    model=dreamer_model,
-                    system_instruction=_DREAMER_SYSTEM_PROMPT,
-                    contents=dream_context + [
+                try:
+                    # Dreamer generates ideas.
+                    idea = await _ask(models.dreamer, _DREAMER_SYSTEM_PROMPT, dream_context + [
                         {"role": "user", "parts": [{"text": "Generate new dream seeds."}]}
-                    ],
-                )
-                dreamer_response: GeminiChatResponse = await workflow.execute_activity(
-                    generate_content,
-                    dreamer_request,
-                    start_to_close_timeout=timedelta(seconds=60),
-                    retry_policy=_RETRY_POLICY,
-                )
-                seeds_generated += 1
-                if dreamer_response.text:
-                    last_idea = dreamer_response.text
+                    ])
+                    result.seeds_generated += 1
+                    if idea:
+                        result.final_idea = idea
 
-                # Judge evaluates for breakthrough.
-                judge_request = GeminiChatRequest(
-                    model=judge_model,
-                    system_instruction=_JUDGE_COLLABORATOR_PROMPT,
-                    contents=[
-                        {"role": "user", "parts": [{"text": dreamer_response.text}]}
-                    ],
-                )
-                judge_response: GeminiChatResponse = await workflow.execute_activity(
-                    generate_content,
-                    judge_request,
-                    start_to_close_timeout=timedelta(seconds=60),
-                    retry_policy=_RETRY_POLICY,
-                )
+                    # Judge evaluates for breakthrough.
+                    verdict = await _ask(models.judge, _JUDGE_COLLABORATOR_PROMPT, [
+                        {"role": "user", "parts": [{"text": idea}]}
+                    ])
+                except ActivityError as exc:
+                    if getattr(exc.cause, "type", None) != CONTEXT_FULL or not result.final_idea:
+                        raise
+                    # Keep the ideas so far.
+                    workflow.logger.warning("Dream cycle ended early: %s", exc.cause)
+                    result.context_full = True
+                    return result
+                result.iterations = iteration + 1
 
                 # Check for breakthrough signal in Judge response.
-                if _detect_breakthrough(judge_response.text):
-                    return DreamWorkflowResult(
-                        breakthrough=True,
-                        breakthrough_insight=judge_response.text,
-                        iterations=iteration + 1,
-                        seeds_generated=seeds_generated,
-                        final_idea=last_idea,
-                    )
+                if _detect_breakthrough(verdict):
+                    result.breakthrough = True
+                    result.breakthrough_insight = verdict
+                    return result
 
                 # Add to dream context for next iteration.
-                dream_context.append(
-                    {"role": "model", "parts": [{"text": dreamer_response.text}]}
-                )
+                dream_context.append({"role": "model", "parts": [{"text": idea}]})
 
             # No breakthrough — return the best (last) idea rather than
             # discarding a cycle's worth of generation.
-            return DreamWorkflowResult(
-                breakthrough=False,
-                iterations=input.max_iterations,
-                seeds_generated=seeds_generated,
-                final_idea=last_idea,
-            )
+            return result
 
     @workflow.defn
     class ConsolidationWorkflow:

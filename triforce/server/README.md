@@ -151,7 +151,7 @@ model drops that agent's session choice. Saved choices live in
 
 The Executor follows a change from the next message on every connection. The
 other agents do not run in this server: other processes read saved choices when
-they build them. If the chosen model cannot be served, the agent uses its
+they build them, and the dream cycle each time it starts. If the chosen model cannot be served, the agent uses its
 fallback until it can (provider checks are cached for 30 seconds). An agent with
 no cloud model in `agents.yaml` refuses one here too.
 

@@ -15,7 +15,8 @@ from triforce.llm.errors import AgentTableError
 from triforce.llm.registry import get_registry
 from triforce.llm.router import Router
 
-AGENTS = ("root", "executor", "judge_filter", "judge_collaborator", "dreamer", "consolidation")
+AGENTS = ("root", "executor", "judge_filter", "judge_collaborator", "reflective", "dreamer",
+          "consolidation")
 LOCAL, OTHER_LOCAL = "lms-qwen3.8-27b", "lms-gpt-oss-20b"
 FLASH, PRO = "gemini-3.5-flash", "gemini-3.1-pro-preview"
 
@@ -48,7 +49,7 @@ def test_shipped_table_starts_every_agent_on_one_local_model():
     assert set(table) == set(AGENTS)
     assert {row.model for row in table.values()} == {LOCAL}
     assert {a for a, row in table.items() if row.fallback == PRO} == {
-        "dreamer", "judge_collaborator"}
+        "dreamer", "judge_collaborator", "reflective"}
     assert all(row.fallback in (FLASH, PRO) for row in table.values())
 
 
