@@ -175,6 +175,8 @@ At connection time the server picks a responder (`triforce/server/executor.py`):
   `InMemoryRunner` session driving `triforce.agents.executor.agent
   .executor_agent`, with SSE token streaming when the ADK version supports it.
   `server.hello` carries `simulated: false`.
+  On LM Studio a chat that no longer fits in the loaded context ends with an
+  error that says so. Reload the page to start a new one.
 - **Simulated path** — anything else (or `DANTE_FORCE_SIMULATED=1`): the
   `DemoResponder` streams a canned-but-varied reply token by token with
   realistic delays and identical protocol behavior. `server.hello` carries

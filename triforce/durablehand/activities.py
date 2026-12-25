@@ -313,15 +313,14 @@ async def _loaded_context(provider: Any, served_model: str, tries: int = 1) -> i
         await asyncio.sleep(1)
 
 
-#: What LM Studio (llama.cpp) says when even a cut prompt does not fit.
-_TOO_LONG = re.compile(r"exceeds the available context size \((\d+) tokens\)")
-
-
 def _refused_for_size(exc: Exception) -> int | None:
     """The loaded context size, when the server refused a prompt for its length."""
     response = getattr(exc, "response", None)
-    found = _TOO_LONG.search(getattr(response, "text", "") or "")
-    return int(found[1]) if found and getattr(response, "status_code", None) == 400 else None
+    if getattr(response, "status_code", None) != 400:
+        return None
+    from triforce.llm.providers.lmstudio import refused_size
+
+    return refused_size(getattr(response, "text", "") or "")
 
 
 @activity.defn

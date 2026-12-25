@@ -120,6 +120,33 @@ The Judge filter on user-visible decisions stays on Gemini Pro by default — th
 - **Q2:** Should the router cache decisions per `(request_signature, hour)` to amortize health-check cost? *Yes, but add only after measuring.* Don't preempt with a TTL cache before we see the latency profile.
 - **Q3:** Should Temporal workflows pay the cost of recording the model id even when `DANTE_ROUTER=off`? *Yes — it's two strings of metadata; the future-proofing is worth it.*
 
+## ADK agents and the LM Studio context (issue #12)
+
+LM Studio answers 200 to a conversation longer than the loaded context and drops
+its middle. Measured at 4096 tokens with `gpt-oss-20b`, `qwen3.8-27b` and
+`nemotron-3-nano-4b`: of a chat of about 7,000 tokens the model read 40 to 92. A
+single user message that does not fit returns 400, so consolidation is covered.
+
+`adk_model` gives `LiteLlm` its own client (`triforce/llm/adk_lmstudio.py`), which
+sees every call of every agent. It ends the turn with `ContextFullError` when:
+
+1. the next prompt plus room for a reply does not fit. Near the limit the server
+   counts the new text in a one-token request;
+2. the answer's prompt count shows that part was dropped, or the reply stopped
+   because the window filled up. ADK runs tool calls only once the answer is
+   complete, so none of them runs. Streamed text may already be on screen.
+
+- The arithmetic is DurableHand's (`triforce/durablehand/core.py`). An earlier
+  prompt is recognised by its text, so chats that share a model do not mix.
+- A lower count alone is not a cut. Nemotron's template leaves out earlier
+  reasoning once the user writes again (908 tokens, then 326). That reasoning is
+  subtracted before comparing, and still counted in full in check 1, so a chat
+  can stop a little early.
+- When the server reports no size only check 2 applies.
+- The history is not trimmed: a chat that filled its context needs a new one.
+- The default address is `127.0.0.1`. On Windows `localhost` tries IPv6 first,
+  which took 2 seconds for each connection.
+
 ## Related Work in the Repo
 
 - **`autoresearch.md`** — the memory-system autoresearch loop's "weighted RRF" pattern is structurally identical to fallback-chain scoring here.
